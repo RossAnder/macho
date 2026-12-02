@@ -21,9 +21,11 @@ one static binary.
 
 - **Fast.** Everything is read straight from `/proc`, `/sys`, `os-release` and the
   environment, one `read` per file, and hostname, kernel and uptime come from `uname`
-  and the boot clock without opening anything. macho never spawns a process and links
-  neither Rust's standard library nor libc: it makes its own system calls, allocates
-  from a static arena, and draws logos that were rendered at compile time. See the
+  and the boot clock without opening anything. A package database too big for one
+  `read` is mapped and searched where it lies, so megabytes of dpkg status cost a
+  fraction of a millisecond. macho never spawns a process and links neither Rust's
+  standard library nor libc: it makes its own system calls, allocates from a static
+  arena, and draws logos that were rendered at compile time. See the
   [benchmarks](#benchmarks).
 - **Solid logos.** Logos are small pixel bitmaps drawn with half-block characters, so
   each terminal cell holds two pixels, and shaded logos dither into their bright colour
@@ -45,7 +47,7 @@ cargo install --locked --git https://github.com/RossAnder/macho
 That builds the same static binary as a checkout does. macho runs on Linux, on x86-64
 and aarch64.
 
-With a nightly toolchain, `cargo +nightly tiny` makes the same binary about a fifth
+With a nightly toolchain, `cargo +nightly tiny` makes the same binary about a seventh
 smaller, by rebuilding `core` and `alloc` for size (it needs
 `rustup component add rust-src --toolchain nightly`). It starts no faster. The binary
 lands in `target/x86_64-unknown-linux-gnu/tiny/`.
@@ -83,13 +85,13 @@ To add your own, see [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-logo).
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/bench-light.png">
-  <img src="assets/bench-dark.png" alt="Bar chart of mean time to print one fetch: microfetch and macho both well under a millisecond, then fastfetch, macchina, pfetch and neofetch two to three orders of magnitude slower">
+  <img src="assets/bench-dark.png" alt="Bar chart of mean time to print one fetch: macho and microfetch both well under a millisecond, then macchina, fastfetch, pfetch and neofetch two to three orders of magnitude slower">
 </picture>
 
-On the machine above (2026-10-20), macho printed a fetch in 0.16 ms, within 1% of
-microfetch while also counting packages and finding the shell, terminal and desktop,
-and roughly 150–950× faster than fastfetch, macchina, pfetch and neofetch, including
-fastfetch limited to the same fields. Method, versions and the full table
+On the machine above (2026-12-02), macho printed a fetch in 0.15 ms, about 5% quicker
+than microfetch while also counting packages and finding the shell, terminal and
+desktop, and roughly 180–1190× faster than macchina, fastfetch, pfetch and neofetch,
+including fastfetch limited to the same fields. Method, versions and the full table
 are in [docs/benchmarks.md](docs/benchmarks.md); `scripts/bench.sh` reruns it on your
 machine.
 

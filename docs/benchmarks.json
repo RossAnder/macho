@@ -1,57 +1,57 @@
 {
-  "date": "2026-10-20",
+  "date": "2026-12-02",
   "machine": "AMD Ryzen 7 3700X 8-Core Processor, 16 threads, governor `powersave`",
-  "system": "Arch Linux, Linux 7.2.9-2-cachyos",
-  "versions": "macho 0.1.0 (release build), fastfetch 2.70.0, microfetch 1.2.0, macchina 6.4.0, pfetch, neofetch 7.1.0",
+  "system": "Arch Linux, Linux 7.3.6-3-cachyos",
+  "versions": "macho 0.1.0 (release build), fastfetch 2.72.0, microfetch 1.2.3, macchina 6.4.0, pfetch, neofetch 7.1.0",
   "results": [
     {
-      "name": "microfetch",
-      "mean_ms": 0.1609248377522462,
-      "stddev_ms": 0.018123040364296707,
-      "min_ms": 0.13714,
-      "instructions": 40930.75489762852
-    },
-    {
       "name": "macho",
-      "mean_ms": 0.16264303110273387,
-      "stddev_ms": 0.014523388502244397,
-      "min_ms": 0.146649,
-      "instructions": 43375.9061420044
+      "mean_ms": 0.15159068072113988,
+      "stddev_ms": 0.018063013160844642,
+      "min_ms": 0.13026700000000002,
+      "instructions": 28374.768537365515
     },
     {
-      "name": "fastfetch (macho's fields)",
-      "mean_ms": 25.449328650000016,
-      "stddev_ms": 0.4698622894242909,
-      "min_ms": 24.77211,
-      "instructions": 90402722.19166666
+      "name": "microfetch",
+      "mean_ms": 0.15964701676009235,
+      "stddev_ms": 0.016665060708260945,
+      "min_ms": 0.136108,
+      "instructions": 41617.69565709756
     },
     {
       "name": "macchina",
-      "mean_ms": 26.577850350877185,
-      "stddev_ms": 0.5039401303597744,
-      "min_ms": 25.682019,
-      "instructions": 193111301.4473684
+      "mean_ms": 27.207928550458725,
+      "stddev_ms": 0.47521550195885764,
+      "min_ms": 26.200205,
+      "instructions": 196702543.66055045
+    },
+    {
+      "name": "fastfetch (macho's fields)",
+      "mean_ms": 43.14472540000001,
+      "stddev_ms": 0.4940256270293589,
+      "min_ms": 42.4442,
+      "instructions": 92239662.77142857
     },
     {
       "name": "fastfetch",
-      "mean_ms": 29.968988181818187,
-      "stddev_ms": 0.5689070895194731,
-      "min_ms": 29.124260000000003,
-      "instructions": 99905277.23232323
+      "mean_ms": 46.6310778125,
+      "stddev_ms": 0.6080607229074726,
+      "min_ms": 45.724867,
+      "instructions": 100751738.25
     },
     {
       "name": "pfetch",
-      "mean_ms": 62.13459694000001,
-      "stddev_ms": 0.5305095174647376,
-      "min_ms": 61.196902,
-      "instructions": 247763460.44
+      "mean_ms": 65.45533545999999,
+      "stddev_ms": 0.5032698579533003,
+      "min_ms": 64.605206,
+      "instructions": 249599603.2
     },
     {
       "name": "neofetch",
-      "mean_ms": 155.63957530000002,
-      "stddev_ms": 0.7944668998874309,
-      "min_ms": 153.663341,
-      "instructions": 509648733.92
+      "mean_ms": 180.30481520000004,
+      "stddev_ms": 1.064618705135259,
+      "min_ms": 178.432238,
+      "instructions": 513649271.5
     }
   ]
 }
