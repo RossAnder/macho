@@ -1,10 +1,13 @@
-//! ANSI styling and a line buffer that keeps a whole block of text in one allocation.
+//! ANSI styling, and the line buffer logos are drawn into.
+//!
+//! Only build.rs and the tests draw. The binary copies out what build.rs drew (which
+//! tells the crate so with the `prerendered` cfg) and goes without the buffer.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+#[cfg(any(test, not(prerendered)))]
+use alloc::{string::String, vec::Vec};
 
+#[cfg(test)]
 pub const BOLD: u8 = 1;
-pub const DIM: u8 = 2;
 
 /// SGR foreground code for a 16-colour palette index (add 10 for background).
 pub fn fg_code(index: u8) -> u8 {
@@ -16,6 +19,7 @@ pub fn fg_code(index: u8) -> u8 {
 
 /// Lines of text stored back to back in one `String`. Styling calls are no-ops when
 /// the block was created without colour, so callers never branch on it.
+#[cfg(any(test, not(prerendered)))]
 #[derive(Default)]
 pub struct Block {
     text: String,
@@ -23,13 +27,10 @@ pub struct Block {
     color: bool,
 }
 
+#[cfg(any(test, not(prerendered)))]
 impl Block {
     pub fn new(color: bool, bytes: usize, lines: usize) -> Self {
         Self { text: String::with_capacity(bytes), ends: Vec::with_capacity(lines), color }
-    }
-
-    pub fn color(&self) -> bool {
-        self.color
     }
 
     pub fn len(&self) -> usize {

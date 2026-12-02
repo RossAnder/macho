@@ -18,9 +18,7 @@ mod render;
 pub mod sys;
 mod term;
 
-use alloc::borrow::ToOwned;
-use alloc::format;
-use alloc::string::String;
+use alloc::vec::Vec;
 
 const SUCCESS: i32 = 0;
 const FAILURE: i32 = 1;
@@ -43,48 +41,50 @@ Colour is disabled when NO_COLOR is set.
 pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
     let mut forced_logo = None;
     while let Some(arg) = args.next() {
-        let Ok(flag) = core::str::from_utf8(arg) else {
-            return fail(&format!("unknown argument '{}' (try --help)", String::from_utf8_lossy(arg)));
-        };
-        match flag {
-            "-l" | "--logo" => match args.next().map(core::str::from_utf8) {
-                Some(Ok(name)) => forced_logo = Some(name.to_owned()),
-                _ => return fail("--logo needs a name (see --list-logos)"),
+        match arg {
+            b"-l" | b"--logo" => match args.next() {
+                Some(name) => forced_logo = Some(name),
+                None => return fail(&[b"--logo needs a name (see --list-logos)"]),
             },
-            "--list-logos" => {
-                let names: String = logo::names().flat_map(|name| [name, "\n"]).collect();
-                sys::write_all(1, names.as_bytes());
+            b"--list-logos" => {
+                let mut names = Vec::new();
+                for name in logo::names() {
+                    names.extend_from_slice(name.as_bytes());
+                    names.push(b'\n');
+                }
+                sys::write_all(1, &names);
                 return SUCCESS;
             }
-            "-h" | "--help" => {
+            b"-h" | b"--help" => {
                 sys::write_all(1, HELP.as_bytes());
                 return SUCCESS;
             }
-            "-V" | "--version" => {
+            b"-V" | b"--version" => {
                 sys::write_all(1, concat!("macho ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
                 return SUCCESS;
             }
-            _ => match flag.strip_prefix("--logo=") {
-                Some(name) => forced_logo = Some(name.to_owned()),
-                None => return fail(&format!("unknown argument '{flag}' (try --help)")),
+            _ => match arg.strip_prefix(b"--logo=") {
+                Some(name) => forced_logo = Some(name),
+                None => return fail(&[b"unknown argument '", arg, b"' (try --help)"]),
             },
         }
     }
 
-    let sys = info::System::gather();
-    let logo = match forced_logo {
-        Some(name) => match logo::by_name(&name) {
-            Some(logo) => logo,
-            None => return fail(&format!("unknown logo '{name}' (try --list-logos)")),
-        },
-        None => logo::detect(&sys.os_ids),
+    // A logo that does not exist is refused before anything is read for it.
+    let forced_logo = match forced_logo.map(|name| logo::by_name(name).ok_or(name)) {
+        Some(Err(name)) => return fail(&[b"unknown logo '", name, b"' (try --list-logos)"]),
+        Some(Ok(logo)) => Some(logo),
+        None => None,
     };
-    let color = sys::var_bytes("NO_COLOR").is_none_or(<[u8]>::is_empty);
+    let sys = info::System::gather();
+    let logo = forced_logo.unwrap_or_else(|| logo::detect(sys.os_id, sys.os_id_like));
+    let color = sys::var("NO_COLOR").is_none_or(<[u8]>::is_empty);
     render::print(1, &sys, logo, color);
     SUCCESS
 }
 
-fn fail(msg: &str) -> i32 {
-    sys::write_all(2, format!("macho: {msg}\n").as_bytes());
+/// Reports an error, whose parts are written as they are: an argument need not be UTF-8.
+fn fail(msg: &[&[u8]]) -> i32 {
+    sys::write_all(2, &[b"macho: ", &msg.concat()[..], b"\n"].concat());
     FAILURE
 }

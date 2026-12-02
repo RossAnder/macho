@@ -6,17 +6,23 @@
 //! theme. In shaded logos, normal colours 1–7 dither into their bright twins down
 //! the height of their slot; flat logos carry their own lighting in the bitmap.
 
-use alloc::string::String;
+/// The blank columns left of a logo, and between it and the text beside it. build.rs
+/// draws both into each row.
+#[cfg(any(test, not(prerendered)))]
+pub const MARGIN: &str = "  ";
+pub const GAP: &str = "   ";
 
 pub struct Logo {
     pub name: &'static str,
     /// os-release `ID` values this logo stands for.
     ids: &'static [&'static str],
     pub(crate) colors: &'static [u8],
-    // The bitmap is drawn by `draw`, which only build.rs and the tests compile.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // The bitmap is drawn by `draw`, which only build.rs and the tests compile. The
+    // binary carries what build.rs drew (and tells the crate so with this cfg), so the
+    // bitmaps stay out of it.
+    #[cfg(any(test, not(prerendered)))]
     pub(crate) shaded: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(any(test, not(prerendered)))]
     pub(crate) art: &'static str,
 }
 
@@ -29,7 +35,9 @@ macro_rules! logo {
             name: $name,
             ids: &$ids,
             colors: &$colors,
+            #[cfg(any(test, not(prerendered)))]
             shaded: $shaded,
+            #[cfg(any(test, not(prerendered)))]
             art: include_str!(concat!("../logos/", $name, ".txt")),
         }
     };
@@ -51,20 +59,23 @@ pub(crate) const LOGOS: &[Logo] = &[
     logo!("egg", ids: [], colors: [3, 11, 15, 7, 8, 0], shaded: false),
 ];
 
-pub fn by_name(name: &str) -> Option<&'static Logo> {
-    LOGOS.iter().find(|l| l.name.eq_ignore_ascii_case(name))
+pub fn by_name(name: &[u8]) -> Option<&'static Logo> {
+    LOGOS.iter().find(|l| l.name.as_bytes().eq_ignore_ascii_case(name))
 }
 
 pub fn names() -> impl Iterator<Item = &'static str> {
     LOGOS.iter().map(|l| l.name)
 }
 
-/// Picks the logo for the most specific matching os-release id, falling back to Tux.
-pub fn detect(os_ids: &[String]) -> &'static Logo {
-    os_ids
-        .iter()
-        .find_map(|id| LOGOS.iter().find(|l| l.ids.contains(&id.as_str())))
-        .or_else(|| by_name(FALLBACK))
+/// Picks the logo for os-release's `ID`, or else for the first entry of its `ID_LIKE`
+/// list that has one, falling back to Tux.
+pub fn detect(id: &[u8], id_like: &[u8]) -> &'static Logo {
+    core::iter::once(id)
+        .chain(id_like.split(u8::is_ascii_whitespace))
+        .find_map(|id| {
+            LOGOS.iter().find(|l| l.ids.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(id)))
+        })
+        .or_else(|| by_name(FALLBACK.as_bytes()))
         .expect("the fallback logo is in the table")
 }
 
@@ -89,11 +100,11 @@ mod tests {
 
     #[test]
     fn detection_prefers_id_then_id_like() {
-        let ids = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(detect(&ids(&["cachyos", "arch"])).name, "arch");
-        assert_eq!(detect(&ids(&["endeavouros", "arch"])).name, "endeavouros");
-        assert_eq!(detect(&ids(&["linuxmint", "ubuntu", "debian"])).name, "ubuntu");
-        assert_eq!(detect(&ids(&["plan9"])).name, FALLBACK);
-        assert_eq!(detect(&[]).name, FALLBACK);
+        assert_eq!(detect(b"cachyos", b"arch").name, "arch");
+        assert_eq!(detect(b"endeavouros", b"arch").name, "endeavouros");
+        assert_eq!(detect(b"linuxmint", b"ubuntu debian").name, "ubuntu");
+        assert_eq!(detect(b"Ubuntu", b"").name, "ubuntu");
+        assert_eq!(detect(b"plan9", b"").name, FALLBACK);
+        assert_eq!(detect(b"", b"").name, FALLBACK);
     }
 }

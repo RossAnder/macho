@@ -2,219 +2,458 @@
 
 use alloc::vec::Vec;
 
-use crate::info::{Memory, System};
-use crate::logo::Logo;
+use crate::info::{ARCH, Cpu, Desktop, Memory, System};
+use crate::logo::{GAP, Logo};
 use crate::num::Decimal;
 use crate::sys;
-use crate::term::{BOLD, Block, DIM, fg_code};
+use crate::term::fg_code;
 
-const MARGIN: &str = "  ";
-const GAP: &str = "   ";
-const KEY_WIDTH: usize = 8;
+const RESET: &str = "\x1b[0m";
+const DIM: &str = "\x1b[2m";
+const GREY: &str = "\x1b[90m";
 
-/// Every logo as `build.rs` drew it: name, coloured lines, plain lines, width in cells.
-static PRERENDERED: &[(&str, &[&str], &[&str], usize)] = include!(concat!(env!("OUT_DIR"), "/art.rs"));
+/// The line under the user and host, as long as it can usefully get.
+const RULE: &str = "────────────────────────────────────────────────────────────────";
 
-/// Writes the fetch to `fd`. The art and the info column go out as they are, side by side,
-/// without first being copied into one buffer.
-pub fn print(fd: usize, sys: &System, logo: &Logo, color: bool) {
-    let (art, width) = prerendered(logo, color);
-    let info = info_block(sys, color, fg_code(logo.accent()));
-
-    let height = art.len().max(info.len());
-    let art_top = (height - art.len()) / 2;
-    let info_top = (height - info.len()) / 2;
-
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(height * 5 + 2);
-    parts.push(b"\n");
-    for row in 0..height {
-        parts.push(MARGIN.as_bytes());
-        match row.checked_sub(art_top).and_then(|i| art.get(i)) {
-            Some(line) => parts.push(line.as_bytes()),
-            None => {
-                for x in (0..width).step_by(SPACES.len()) {
-                    parts.push(&SPACES.as_bytes()[..(width - x).min(SPACES.len())]);
-                }
-            }
-        }
-        if let Some(line) = row.checked_sub(info_top).and_then(|i| info.line(i)) {
-            parts.push(GAP.as_bytes());
-            parts.push(line.as_bytes());
-        }
-        parts.push(b"\n");
-    }
-    parts.push(b"\n");
-    sys::write_all_vectored(fd, &parts);
+/// A row of swatches for eight palette colours.
+macro_rules! swatches {
+    ($($code:literal)*) => {
+        concat!($("\x1b[", $code, "m███ ",)* "\x1b[0m")
+    };
 }
 
-/// Blank art for rows below or above a short logo.
-const SPACES: &str = "                                ";
+/// The normal colours above their bright counterparts.
+const PALETTE: [&str; 2] = [swatches!(30 31 32 33 34 35 36 37), swatches!(90 91 92 93 94 95 96 97)];
 
-fn prerendered(logo: &Logo, color: bool) -> (&'static [&'static str], usize) {
-    let (_, colored, plain, width) =
+/// Every logo as `build.rs` drew it: its name, its rows in colour and plain, and a blank
+/// row as wide. A row starts with a newline and the margin, and ends with the gap.
+static PRERENDERED: &[(&str, &[&str], &[&str], &str)] = include!(concat!(env!("OUT_DIR"), "/art.rs"));
+
+fn prerendered(logo: &Logo, color: bool) -> (&'static [&'static str], &'static str) {
+    let (_, colored, plain, blank) =
         PRERENDERED.iter().find(|&&(name, ..)| name == logo.name).expect("build.rs draws every logo");
-    (if color { colored } else { plain }, *width)
+    (if color { colored } else { plain }, blank)
 }
 
-fn push_num(b: &mut Block, n: u64) {
-    b.push(Decimal::new(n).as_str());
+/// Writes the fetch to `fd`, in one `write`.
+pub fn print(fd: usize, sys: &System, logo: &Logo, color: bool) {
+    sys::write_all(fd, &compose(sys, logo, color));
 }
 
+/// A line of the info column.
+#[derive(Clone, Copy)]
+enum Line<'a> {
+    Title,
+    Rule,
+    /// A key, padded to the width of the longest and then a space, and its value.
+    Field(&'static str, Value<'a>),
+    Blank,
+    Swatches(&'static str),
+}
+
+#[derive(Clone, Copy)]
 enum Value<'a> {
-    Text(&'a str),
+    Text(&'a [u8]),
+    Os(&'a [u8]),
     Uptime(u64),
     Packages(&'a [(&'static str, usize)]),
+    Desktop(&'a Desktop),
+    Cpu(&'a Cpu),
     Memory(&'a Memory),
 }
 
-fn info_block(sys: &System, color: bool, accent: u8) -> Block {
-    let mut b = Block::new(color, 1024, 16);
-
-    b.paint(&sys.user, &[BOLD, accent]);
-    b.paint("@", &[DIM]);
-    b.paint(&sys.host, &[BOLD, accent]);
-    b.end_line();
-    let rule_len = sys.user.chars().count() + 1 + sys.host.chars().count();
-    b.sgr(&[fg_code(8)]);
-    (0..rule_len).for_each(|_| b.push_char('─'));
-    b.reset();
-    b.end_line();
+/// The whole fetch: the art and the info column side by side, each centred on the other.
+fn compose(sys: &System, logo: &Logo, color: bool) -> Vec<u8> {
+    let (art, blank) = prerendered(logo, color);
 
     let fields = [
-        ("os", sys.os.as_deref().map(Value::Text)),
-        ("kernel", sys.kernel.as_deref().map(Value::Text)),
-        ("uptime", sys.uptime_secs.map(Value::Uptime)),
-        ("packages", (!sys.packages.is_empty()).then_some(Value::Packages(&sys.packages))),
-        ("shell", sys.shell.as_deref().map(Value::Text)),
-        ("wm", sys.desktop.as_deref().map(Value::Text)),
-        ("terminal", sys.terminal.as_deref().map(Value::Text)),
-        ("cpu", sys.cpu.as_deref().map(Value::Text)),
-        ("memory", sys.memory.as_ref().map(Value::Memory)),
+        ("os       ", sys.os.map(Value::Os)),
+        ("kernel   ", sys.kernel.map(Value::Text)),
+        ("uptime   ", sys.uptime_secs.map(Value::Uptime)),
+        ("packages ", sys.packages.iter().any(|&(_, n)| n > 0).then_some(Value::Packages(&sys.packages))),
+        ("shell    ", sys.shell.map(Value::Text)),
+        ("wm       ", sys.desktop.as_ref().map(Value::Desktop)),
+        ("terminal ", sys.terminal.map(Value::Text)),
+        ("cpu      ", sys.cpu.as_ref().map(Value::Cpu)),
+        ("memory   ", sys.memory.as_ref().map(Value::Memory)),
     ];
-    for (key, value) in fields {
-        let Some(value) = value else { continue };
-        b.sgr(&[accent]);
-        b.push(key);
-        (key.len()..KEY_WIDTH).for_each(|_| b.push_char(' '));
-        b.reset();
-        b.push_char(' ');
-        match value {
-            Value::Text(text) => b.push(text),
-            Value::Uptime(secs) => write_uptime(&mut b, secs),
-            Value::Packages(packages) => write_packages(&mut b, packages),
-            Value::Memory(mem) => write_memory(&mut b, mem),
-        }
-        b.end_line();
+    // The lines are listed before any is written, because their number places the art.
+    let mut lines = [Line::Blank; 2 + 9 + 3];
+    let mut count = 0;
+    let mut add = |line| {
+        lines[count] = line;
+        count += 1;
+    };
+    add(Line::Title);
+    add(Line::Rule);
+    fields.into_iter().for_each(|(key, value)| value.into_iter().for_each(|v| add(Line::Field(key, v))));
+    if color {
+        add(Line::Blank);
+        PALETTE.into_iter().for_each(|row| add(Line::Swatches(row)));
     }
+    let lines = &lines[..count];
 
-    if b.color() {
-        b.end_line();
-        write_palette(&mut b);
+    let height = art.len().max(lines.len());
+    let art_top = (height - art.len()) / 2;
+    let info_top = (height - lines.len()) / 2;
+
+    let mut out = Out::new(color, fg_code(logo.accent()));
+    for row in 0..height {
+        let art = row.checked_sub(art_top).and_then(|i| art.get(i)).copied().unwrap_or(blank);
+        match row.checked_sub(info_top).and_then(|i| lines.get(i)) {
+            // Nothing follows the art, so neither does the gap.
+            Some(Line::Blank) | None => out.push(&art[..art.len() - GAP.len()]),
+            Some(&line) => {
+                out.push(art);
+                write_line(&mut out, line, sys);
+            }
+        }
     }
-    b
+    out.push("\n\n");
+    out.buf
 }
 
-/// Two rows of swatches: the normal colours above their bright counterparts.
-fn write_palette(b: &mut Block) {
-    for offset in [0, 8] {
-        for i in 0..8 {
-            b.sgr(&[fg_code(offset + i)]);
-            b.push("███ ");
+/// The text of a fetch as it is put together. Styling is left out of a plain one, so
+/// callers never branch on colour.
+struct Out {
+    buf: Vec<u8>,
+    color: bool,
+    /// The escape sequence for the logo's accent colour, such as `\x1b[34m`.
+    accent: [u8; 5],
+}
+
+impl Out {
+    fn new(color: bool, accent: u8) -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+            color,
+            accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'],
         }
-        b.reset();
-        b.end_line();
+    }
+
+    fn push(&mut self, text: impl AsRef<[u8]>) {
+        self.push_bytes(text.as_ref());
+    }
+
+    /// One copy of the code for every kind of text `push` takes.
+    fn push_bytes(&mut self, text: &[u8]) {
+        self.buf.extend_from_slice(text);
+    }
+
+    fn num(&mut self, n: u64) {
+        self.push(Decimal::new(n).as_bytes());
+    }
+
+    fn style(&mut self, sequence: impl AsRef<[u8]>) {
+        if self.color {
+            self.push(sequence);
+        }
+    }
+
+    fn dim(&mut self, text: &str) {
+        self.style(DIM);
+        self.push(text);
+        self.style(RESET);
+    }
+
+    /// The start of a bold run in the accent colour: `\x1b[1;34m`.
+    fn bold_accent(&mut self) {
+        let [.., tens, units, _] = self.accent;
+        self.style([0x1b, b'[', b'1', b';', tens, units, b'm']);
+    }
+
+    /// A key in the accent colour, and the space after it.
+    fn key(&mut self, key: &str) {
+        if !self.color {
+            return self.push(key);
+        }
+        let mut label = *b"\x1b[00m        \x1b[0m ";
+        label[..5].copy_from_slice(&self.accent);
+        label[5..13].copy_from_slice(&key.as_bytes()[..8]);
+        self.push(label);
     }
 }
 
-fn write_packages(b: &mut Block, packages: &[(&str, usize)]) {
-    for (i, &(manager, count)) in packages.iter().enumerate() {
-        if i > 0 {
-            b.paint(" · ", &[DIM]);
+fn write_line(out: &mut Out, line: Line, sys: &System) {
+    match line {
+        Line::Title => {
+            out.bold_accent();
+            out.push(sys.user);
+            out.style(RESET);
+            out.dim("@");
+            out.bold_accent();
+            out.push(sys.host);
+            out.style(RESET);
         }
-        push_num(b, count as u64);
-        b.push_char(' ');
-        b.paint(manager, &[DIM]);
+        Line::Rule => {
+            out.style(GREY);
+            let mut cells = chars(sys.user) + 1 + chars(sys.host);
+            while cells > 0 {
+                let run = cells.min(RULE.len() / '─'.len_utf8());
+                out.push(&RULE[..run * '─'.len_utf8()]);
+                cells -= run;
+            }
+            out.style(RESET);
+        }
+        Line::Field(key, value) => {
+            out.key(key);
+            write_value(out, value);
+        }
+        Line::Blank => {}
+        Line::Swatches(row) => out.push(row),
     }
 }
 
-fn write_uptime(b: &mut Block, secs: u64) {
+/// The number of characters in UTF-8 `text`: every byte but the continuation bytes.
+fn chars(text: &[u8]) -> usize {
+    text.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+}
+
+fn write_value(out: &mut Out, value: Value) {
+    match value {
+        Value::Text(text) => out.push(text),
+        Value::Os(name) => {
+            out.push(name);
+            out.push(" ");
+            out.push(ARCH);
+        }
+        Value::Uptime(secs) => write_uptime(out, secs),
+        Value::Packages(packages) => write_packages(out, packages),
+        Value::Desktop(desktop) => {
+            out.push(desktop.name);
+            if let Some(session) = desktop.session {
+                out.push(" (");
+                out.push(session);
+                out.push(")");
+            }
+        }
+        Value::Cpu(cpu) => {
+            out.push(cpu.name);
+            if let Some(threads) = cpu.threads {
+                out.push(" (");
+                out.num(threads as u64);
+                out.push(")");
+            }
+        }
+        Value::Memory(mem) => write_memory(out, mem),
+    }
+}
+
+fn write_packages(out: &mut Out, packages: &[(&str, usize)]) {
+    let mut first = true;
+    for &(manager, count) in packages.iter().filter(|&&(_, count)| count > 0) {
+        if !first {
+            out.dim(" · ");
+        }
+        first = false;
+        out.num(count as u64);
+        out.push(" ");
+        out.dim(manager);
+    }
+}
+
+fn write_uptime(out: &mut Out, secs: u64) {
     let (days, hours, mins) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     if days > 0 {
-        push_num(b, days);
-        b.push("d ");
+        out.num(days);
+        out.push("d ");
     }
     if days > 0 || hours > 0 {
-        push_num(b, hours);
-        b.push("h ");
+        out.num(hours);
+        out.push("h ");
     }
-    push_num(b, mins);
-    b.push_char('m');
+    out.num(mins);
+    out.push("m");
 }
 
-fn write_memory(b: &mut Block, mem: &Memory) {
+fn write_memory(out: &mut Out, mem: &Memory) {
     // Tenths of a GiB, rounded, in integer arithmetic.
     let gib10 = |kib: u64| (kib * 10 + (1 << 19)) >> 20;
-    let (used, total) = (gib10(mem.used_kib), gib10(mem.total_kib));
     let percent = mem.used_kib * 100 / mem.total_kib.max(1);
-    let level = match percent {
-        0..=59 => 2,
-        60..=84 => 3,
-        _ => 1,
-    };
-    for (i, tenths) in [used, total].into_iter().enumerate() {
-        b.push(if i == 0 { "" } else { " / " });
-        push_num(b, tenths / 10);
-        b.push_char('.');
-        push_num(b, tenths % 10);
+    for (i, tenths) in [gib10(mem.used_kib), gib10(mem.total_kib)].into_iter().enumerate() {
+        out.push(if i == 0 { "" } else { " / " });
+        out.num(tenths / 10);
+        out.push(".");
+        out.num(tenths % 10);
     }
-    b.push(" GiB ");
-    b.sgr(&[fg_code(level)]);
-    push_num(b, percent);
-    b.push_char('%');
-    b.reset();
+    out.push(" GiB ");
+    // Green, then yellow, then red as memory fills.
+    out.style(match percent {
+        0..=59 => "\x1b[32m",
+        60..=84 => "\x1b[33m",
+        _ => "\x1b[31m",
+    });
+    out.num(percent);
+    out.push("%");
+    out.style(RESET);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logo::MARGIN;
 
-    fn rendered(f: impl FnOnce(&mut Block)) -> String {
-        let mut b = Block::default();
-        f(&mut b);
-        b.end_line();
-        b.line(0).unwrap().to_owned()
+    fn rendered(f: impl FnOnce(&mut Out)) -> String {
+        let mut out = Out::new(false, 34);
+        f(&mut out);
+        String::from_utf8(out.buf).unwrap()
+    }
+
+    fn system() -> System {
+        System {
+            user: b"ross",
+            host: b"sp\xc3\xafke",
+            os: Some(b"Arch Linux"),
+            os_id: b"arch",
+            os_id_like: b"",
+            kernel: Some(b"6.17.1-arch1-1"),
+            uptime_secs: Some(90_061),
+            packages: [("pacman", 1065), ("dpkg", 0), ("apk", 0), ("xbps", 0), ("flatpak", 12), ("nix", 0)],
+            shell: Some(b"fish"),
+            desktop: Some(Desktop { name: b"niri", session: Some("wayland") }),
+            terminal: None,
+            cpu: Some(Cpu { name: b"AMD Ryzen 7 3700X", threads: Some(16) }),
+            memory: Some(Memory { used_kib: 8_912_896, total_kib: 32_822_444 }),
+        }
+    }
+
+    /// `text` as a terminal shows it: without its escape sequences.
+    fn visible(text: &str) -> String {
+        let mut shown = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find('\x1b') {
+            shown.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = &rest[rest.find('m').unwrap() + 1..];
+        }
+        shown + rest
     }
 
     #[test]
     fn prerendered_logos_match_the_renderer() {
         for logo in crate::logo::LOGOS {
             for color in [true, false] {
-                let ((lines, width), live) = (prerendered(logo, color), logo.render(color));
-                assert_eq!(width, live.width, "{}", logo.name);
-                assert_eq!(lines.len(), live.lines.len(), "{}", logo.name);
-                for (i, &line) in lines.iter().enumerate() {
-                    assert_eq!(Some(line), live.lines.line(i), "{} line {i}", logo.name);
+                let ((rows, blank), live) = (prerendered(logo, color), logo.render(color));
+                assert_eq!(blank, ["\n", MARGIN, &" ".repeat(live.width), GAP].concat(), "{}", logo.name);
+                assert_eq!(rows.len(), live.lines.len(), "{}", logo.name);
+                for (i, &row) in rows.iter().enumerate() {
+                    let line = live.lines.line(i).unwrap();
+                    assert_eq!(row, ["\n", MARGIN, line, GAP].concat(), "{} line {i}", logo.name);
                 }
             }
         }
     }
 
     #[test]
+    fn the_info_column_sits_beside_the_art() {
+        let os = "os       Arch Linux ".to_owned() + ARCH;
+        let info = [
+            "ross@spïke",
+            "──────────",
+            &os,
+            "kernel   6.17.1-arch1-1",
+            "uptime   1d 1h 1m",
+            "packages 1065 pacman · 12 flatpak",
+            "shell    fish",
+            "wm       niri (wayland)",
+            "cpu      AMD Ryzen 7 3700X (16)",
+            "memory   8.5 / 31.3 GiB 27%",
+        ]
+        .map(|line| line.to_string());
+        let swatches = ["".to_owned(), "███ ".repeat(8), "███ ".repeat(8)];
+
+        for logo in crate::logo::LOGOS {
+            for color in [false, true] {
+                let (art, blank) = prerendered(logo, color);
+                let text = String::from_utf8(compose(&system(), logo, color)).unwrap();
+                let rows: Vec<&str> =
+                    text.strip_prefix('\n').unwrap().strip_suffix("\n\n").unwrap().split('\n').collect();
+                let expected: Vec<&String> = info.iter().chain(swatches.iter().filter(|_| color)).collect();
+                assert_eq!(rows.len(), art.len().max(expected.len()), "{}", logo.name);
+
+                // Each row is a row of the art, or as many blanks, and then the gap and
+                // its line of the column, if it has one.
+                let art_top = (rows.len() - art.len()) / 2;
+                let info_top = (rows.len() - expected.len()) / 2;
+                for (i, row) in rows.iter().enumerate() {
+                    let drawn = i.checked_sub(art_top).and_then(|i| art.get(i)).unwrap_or(&blank);
+                    let drawn = visible(drawn.strip_prefix('\n').unwrap());
+                    let line =
+                        i.checked_sub(info_top).and_then(|i| expected.get(i)).filter(|l| !l.is_empty());
+                    let shown = match line {
+                        Some(line) => drawn + line,
+                        None => drawn.strip_suffix(GAP).unwrap().to_owned(),
+                    };
+                    assert_eq!(visible(row), shown, "{} row {i}", logo.name);
+                }
+                assert_eq!(text.contains('\x1b'), color);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_fields_drop_their_lines() {
+        let bare = System {
+            os: None,
+            kernel: None,
+            uptime_secs: None,
+            packages: [("pacman", 0); 6],
+            shell: None,
+            desktop: None,
+            cpu: None,
+            memory: None,
+            ..system()
+        };
+        let logo = crate::logo::by_name(b"egg").unwrap();
+        let width = prerendered(logo, false).1.len() - "\n".len();
+        let text = String::from_utf8(compose(&bare, logo, false)).unwrap();
+        let beside: Vec<String> = text.lines().map(|row| row.chars().skip(width).collect()).collect();
+        let shown: Vec<&str> =
+            beside.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
+        assert_eq!(shown, ["ross@spïke", "──────────"]);
+    }
+
+    #[test]
+    fn long_names_get_a_rule_as_long() {
+        let sys = System { user: &[b'u'; 70], host: &[b'h'; 70], ..system() };
+        let text = String::from_utf8(compose(&sys, crate::logo::by_name(b"egg").unwrap(), false)).unwrap();
+        assert_eq!(text.matches('─').count(), 141);
+    }
+
+    #[test]
     fn uptime_drops_leading_zero_units() {
-        assert_eq!(rendered(|b| write_uptime(b, 59)), "0m");
-        assert_eq!(rendered(|b| write_uptime(b, 3_660)), "1h 1m");
-        assert_eq!(rendered(|b| write_uptime(b, 90_061)), "1d 1h 1m");
+        assert_eq!(rendered(|out| write_uptime(out, 59)), "0m");
+        assert_eq!(rendered(|out| write_uptime(out, 3_660)), "1h 1m");
+        assert_eq!(rendered(|out| write_uptime(out, 90_061)), "1d 1h 1m");
     }
 
     #[test]
     fn memory_rounds_to_tenths_of_a_gib() {
         let mem = Memory { used_kib: 8_912_896, total_kib: 32_822_444 };
-        assert_eq!(rendered(|b| write_memory(b, &mem)), "8.5 / 31.3 GiB 27%");
+        assert_eq!(rendered(|out| write_memory(out, &mem)), "8.5 / 31.3 GiB 27%");
     }
 
     #[test]
     fn packages_join_with_dots() {
-        let packages = [("pacman", 1065), ("flatpak", 12)];
-        assert_eq!(rendered(|b| write_packages(b, &packages)), "1065 pacman · 12 flatpak");
+        let packages = [("pacman", 1065), ("dpkg", 0), ("flatpak", 12)];
+        assert_eq!(rendered(|out| write_packages(out, &packages)), "1065 pacman · 12 flatpak");
+    }
+
+    #[test]
+    fn colour_wraps_text_without_changing_it() {
+        let mut out = Out::new(true, 34);
+        write_line(&mut out, Line::Title, &system());
+        out.push("|");
+        out.key("os       ");
+        let text = String::from_utf8(out.buf).unwrap();
+        assert_eq!(
+            text,
+            "\x1b[1;34mross\x1b[0m\x1b[2m@\x1b[0m\x1b[1;34mspïke\x1b[0m|\x1b[34mos      \x1b[0m "
+        );
+        assert_eq!(rendered(|out| out.key("os       ")), "os       ");
+        assert_eq!(PALETTE[0].matches("███ ").count(), 8);
+        assert!(
+            PALETTE[1].starts_with("\x1b[90m███ \x1b[91m") && PALETTE[1].ends_with("\x1b[97m███ \x1b[0m")
+        );
     }
 }

@@ -19,6 +19,10 @@ test = false
 
 [dependencies]
 
+# build.rs sets `prerendered` for the crate, and compiles `src/logo.rs` itself without it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(prerendered)"] }
+
 # No unwinding: there is no runtime to unwind into.
 [profile.dev]
 panic = "abort"
