@@ -12,7 +12,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spawning processes.
 - Half-block pixel logos in the terminal's own palette, drawn in the style of Game Boy
   sprites, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and listed with
-  `--list-logos`.
+  `--list-logos`. None is wider than 36 columns, which leaves room for the text beside
+  it in an 80-column terminal.
 - `NO_COLOR` support.
 - A static binary that links neither the standard library nor libc, for x86-64 and
   aarch64 Linux. On x86-64 it is 33 KB (2026-12-26, `cargo build --release`): the drawn

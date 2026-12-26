@@ -103,7 +103,7 @@ the same egg looks like this in eggshell:
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/egg-light.png">
-  <img src="assets/egg-dark.png" width="664" alt="macho --logo egg: a cracked pixel-art egg with yolk running down its side and a piece of its shell beside it, next to the system info">
+  <img src="assets/egg-dark.png" width="696" alt="macho --logo egg: a cracked pixel-art egg with yolk running down its side and a piece of its shell in front of it, next to the system info">
 </picture>
 
 ## License

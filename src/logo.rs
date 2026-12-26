@@ -103,6 +103,14 @@ mod tests {
     }
 
     #[test]
+    fn every_logo_leaves_room_for_the_info_column() {
+        for logo in LOGOS {
+            let width = logo.art.lines().map(str::len).max().unwrap_or(0);
+            assert!(width <= 36 && logo.art.lines().count() <= 32, "{} is too large", logo.name);
+        }
+    }
+
+    #[test]
     fn detection_prefers_id_then_id_like() {
         assert_eq!(detect(b"cachyos", b"arch").name, "arch");
         assert_eq!(detect(b"endeavouros", b"arch").name, "endeavouros");
