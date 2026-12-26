@@ -16,9 +16,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sprites, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and listed with
   `--list-logos`. None is wider than 36 columns, which leaves room for the text beside
   it in an 80-column terminal.
+- In a terminal, a line too long for the space beside the logo continues below itself
+  there, rather than running into the logo.
 - `NO_COLOR` support.
 - A static binary that links neither the standard library nor libc, for x86-64 and
-  aarch64 Linux. On x86-64 it is 33 KB (2026-12-26, `cargo build --release`): the drawn
+  aarch64 Linux. On x86-64 it is 35 KB (2026-12-27, `cargo build --release`): the drawn
   logos are coded as pieces of text they share, one block of memory stands in for an
   allocator, and a release build reports a panic without its message.
 - Logos are drawn with as few colour changes as their pixels allow, flipping half-block

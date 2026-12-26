@@ -12,6 +12,7 @@ mod nr {
     pub const READ: usize = 0;
     pub const WRITE: usize = 1;
     pub const MMAP: usize = 9;
+    pub const IOCTL: usize = 16;
     pub const UNAME: usize = 63;
     pub const GETUID: usize = 102;
     pub const GETPPID: usize = 110;
@@ -27,6 +28,7 @@ mod nr {
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const MMAP: usize = 222;
+    pub const IOCTL: usize = 29;
     pub const UNAME: usize = 160;
     pub const GETUID: usize = 174;
     pub const GETPPID: usize = 173;
@@ -435,6 +437,17 @@ pub fn getuid() -> u32 {
     unsafe { syscall(nr::GETUID, [0; 6]) as u32 }
 }
 
+/// The width of the terminal that `fd` is, or `None` if it is something else or does not
+/// know its width.
+pub fn columns(fd: usize) -> Option<usize> {
+    const TIOCGWINSZ: usize = 0x5413;
+    // `struct winsize`: rows, columns, and the same in pixels.
+    let mut size = [0u16; 4];
+    // SAFETY: the kernel writes a `struct winsize`, which `size` has the layout of.
+    ok(unsafe { syscall(nr::IOCTL, [fd, TIOCGWINSZ, size.as_mut_ptr() as usize, 0, 0, 0]) })?;
+    (size[1] > 0).then_some(size[1].into())
+}
+
 /// Writes all of `bytes`, giving up on the first error (such as a closed pipe).
 pub fn write_all(fd: usize, mut bytes: &[u8]) {
     while !bytes.is_empty() {
@@ -658,6 +671,20 @@ mod tests {
         assert!(!stat(c"/proc/self/stat").unwrap().is_dir);
         let exe = std::env::current_exe().unwrap();
         assert_eq!(stat(&c(&exe)).unwrap().size as u64, fs::metadata(&exe).unwrap().len());
+    }
+
+    #[test]
+    fn only_a_terminal_with_a_size_has_columns() {
+        use std::os::fd::AsRawFd;
+
+        let open = |path| std::fs::File::options().read(true).write(true).open(path).unwrap();
+        assert_eq!(columns(open("/dev/null").as_raw_fd() as usize), None);
+        let terminal = open("/dev/ptmx");
+        let fd = terminal.as_raw_fd() as usize;
+        assert_eq!(columns(fd), None);
+        let mut stty = std::process::Command::new("stty");
+        assert!(stty.args(["cols", "123"]).stdin(terminal.try_clone().unwrap()).status().unwrap().success());
+        assert_eq!(columns(fd), Some(123));
     }
 
     #[test]

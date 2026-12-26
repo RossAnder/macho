@@ -5,6 +5,7 @@ use crate::logo::{GAP, LOGOS, Logo, MARGIN};
 use crate::num::Decimal;
 use crate::output::Output;
 use crate::term::fg_code;
+use crate::wrap::{Breaks, char_index, chars};
 
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
@@ -13,12 +14,21 @@ const GREY: &str = "\x1b[90m";
 /// The line under the user and host, as long as it can usefully get.
 const RULE: &[u8] = "────────────────────────────────────────────────────────────────".as_bytes();
 
-/// A row of swatches for eight palette colours.
+/// A row of swatches for eight palette colours, each as wide as `SWATCH`.
 macro_rules! swatches {
     ($($code:literal)*) => {
-        concat!($("\x1b[", $code, "m███ ",)* "\x1b[0m")
+        concat!($("\x1b[", $code, "m███ ",)*)
     };
 }
+
+const SWATCH: &str = "███ ";
+
+/// The width of a key and the space after it.
+const KEY: usize = 9;
+
+/// The narrowest column that lines are broken to fit. In a narrower one little would be
+/// left of them, so there the terminal wraps them as it does any text.
+const NARROWEST: usize = KEY + 8;
 
 /// The normal colours above their bright counterparts.
 const PALETTE: [&str; 2] = [swatches!(30 31 32 33 34 35 36 37), swatches!(90 91 92 93 94 95 96 97)];
@@ -71,8 +81,8 @@ enum Value<'a> {
 }
 
 /// Pushes the whole fetch: the art and the info column side by side, each centred on the
-/// other.
-pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool) {
+/// other. In a terminal of `columns`, long lines continue on the column's next row.
+pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool, columns: Option<usize>) {
     let art = drawn(logo);
 
     let fields = [
@@ -86,7 +96,6 @@ pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool) {
         ("cpu      ", sys.cpu.as_ref().map(Value::Cpu)),
         ("memory   ", sys.memory.as_ref().map(Value::Memory)),
     ];
-    // The lines are listed before any is written, because their number places the art.
     let mut lines = [Line::Blank; 2 + 9 + 3];
     let mut count = 0;
     let mut add = |line| {
@@ -102,29 +111,38 @@ pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool) {
     }
     let lines = &lines[..count];
 
-    let art_height = usize::from(art.height);
-    let height = art_height.max(lines.len());
-    let art_top = (height - art_height) / 2;
-    let info_top = (height - lines.len()) / 2;
-
     let mut out = Out::new(to, color, fg_code(logo.accent()));
-    let mut codes = if color { art.color } else { art.plain }.iter();
-    for row in 0..height {
-        if (art_top..art_top + art_height).contains(&row) {
-            out.art_row(&mut codes);
-        } else {
-            out.push("\n");
-            (0..MARGIN.len() + usize::from(art.width)).for_each(|_| out.push(" "));
-        }
-        match row.checked_sub(info_top).and_then(|i| lines.get(i)) {
-            Some(Line::Blank) | None => {}
-            Some(&line) => {
-                out.push(GAP);
-                write_line(&mut out, line, sys);
-            }
+    out.blank = MARGIN.len() + usize::from(art.width);
+    out.room = columns
+        .and_then(|columns| columns.checked_sub(out.blank + GAP.len()))
+        .filter(|&room| room >= NARROWEST)
+        .unwrap_or(usize::MAX);
+
+    // The rows are counted before any is written, because their number places the art.
+    let info_height: usize = lines.iter().map(|&line| out.measure(line, sys)).sum();
+    let art_height = usize::from(art.height);
+    let height = art_height.max(info_height);
+    let info_top = (height - info_height) / 2;
+    out.above = (height - art_height) / 2;
+    out.codes = if color { art.color } else { art.plain }.iter();
+
+    (0..info_top).for_each(|_| out.start_row());
+    for &line in lines {
+        out.measure(line, sys);
+        out.start_row();
+        if !matches!(line, Line::Blank) {
+            out.raw(GAP);
+            write_line(&mut out, line, sys);
         }
     }
-    out.push("\n\n");
+    (info_top + info_height..height).for_each(|_| out.start_row());
+    out.raw("\n\n");
+}
+
+#[derive(Clone, Copy)]
+enum Style {
+    Code(&'static str),
+    BoldAccent,
 }
 
 /// An output, and the styling for it. Styling is left out of a plain fetch, so callers
@@ -134,20 +152,124 @@ struct Out<'a, 'b> {
     color: bool,
     /// The escape sequence for the logo's accent colour, such as `\x1b[34m`.
     accent: [u8; 5],
+    /// The style of the text being pushed, to take up again after a break.
+    style: Style,
+
+    /// The art's rows still to come, how many blank ones precede them, and their width.
+    codes: core::slice::Iter<'static, u8>,
+    above: usize,
+    blank: usize,
+
+    /// The cells a row of the info column has, or `usize::MAX` if lines are not broken.
+    room: usize,
+    /// While set, text goes to `breaks` and not to the output.
+    measuring: bool,
+    /// Where the current line breaks, how many of the breaks have been made, and how many
+    /// characters of the line have been pushed.
+    breaks: Breaks,
+    made: usize,
+    at: usize,
+    /// The blanks before the later rows of a broken line.
+    indent: usize,
 }
 
 impl<'a, 'b> Out<'a, 'b> {
     fn new(to: &'a mut Output<'b>, color: bool, accent: u8) -> Self {
-        Self { to, color, accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'] }
+        Self {
+            to,
+            color,
+            accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'],
+            style: Style::Code(RESET),
+            codes: [].iter(),
+            above: 0,
+            blank: 0,
+            room: usize::MAX,
+            measuring: false,
+            breaks: Breaks::new(usize::MAX),
+            made: 0,
+            at: 0,
+            indent: 0,
+        }
     }
 
+    /// Finds the breaks in `line`, ready to write it, and returns how many rows it takes.
+    fn measure(&mut self, line: Line, sys: &System) -> usize {
+        if self.room == usize::MAX {
+            return 1;
+        }
+        self.indent = if matches!(line, Line::Field(..)) { KEY } else { 0 };
+        self.breaks = Breaks::new(self.room - self.indent);
+        (self.made, self.at) = (0, 0);
+        self.measuring = true;
+        write_line(self, line, sys);
+        self.measuring = false;
+        1 + self.breaks.found().len()
+    }
+
+    /// Pushes text that is part of a line, and may be broken.
     fn push(&mut self, text: impl AsRef<[u8]>) {
-        self.to.push(text.as_ref());
+        self.push_bytes(text.as_ref());
     }
 
-    /// The next row of a logo, whose codes it takes from `codes`.
-    fn art_row(&mut self, codes: &mut core::slice::Iter<u8>) {
-        while let Some(piece) = codes.next().and_then(|&code| DRAWN.pieces.get(usize::from(code))) {
+    #[inline(never)]
+    fn push_bytes(&mut self, mut text: &[u8]) {
+        if self.measuring {
+            return self.breaks.add(text);
+        }
+        while let Some(&next) = self.breaks.found().get(self.made)
+            && let Some(end) = char_index(text, next - self.at)
+        {
+            self.raw(&text[..end]);
+            self.break_row();
+            self.made += 1;
+            let rest = &text[end..];
+            text = rest.strip_prefix(b" ").unwrap_or(rest);
+            self.at = next + rest.len() - text.len();
+        }
+        self.raw(text);
+        if self.made < self.breaks.found().len() {
+            self.at += chars(text);
+        }
+    }
+
+    /// Pushes text that takes no part in where a line breaks.
+    fn raw(&mut self, text: impl AsRef<[u8]>) {
+        self.raw_bytes(text.as_ref());
+    }
+
+    #[inline(never)]
+    fn raw_bytes(&mut self, text: &[u8]) {
+        if !self.measuring {
+            self.to.push(text);
+        }
+    }
+
+    /// Goes on to the next row in the middle of a line.
+    fn break_row(&mut self) {
+        let style = self.style;
+        self.style(Style::Code(RESET));
+        self.start_row();
+        self.blanks(GAP.len() + self.indent);
+        self.style(style);
+    }
+
+    /// Starts a row with the logo's next one, or with blanks above and below the logo.
+    fn start_row(&mut self) {
+        if self.above == 0 && !self.codes.as_slice().is_empty() {
+            return self.art_row();
+        }
+        self.above = self.above.saturating_sub(1);
+        self.raw("\n");
+        self.blanks(self.blank);
+    }
+
+    #[inline(never)]
+    fn blanks(&mut self, count: usize) {
+        (0..count).for_each(|_| self.raw(" "));
+    }
+
+    fn art_row(&mut self) {
+        while let Some(piece) = self.codes.next().and_then(|&code| DRAWN.pieces.get(usize::from(code))) {
             self.to.push_piece(piece);
         }
     }
@@ -156,69 +278,71 @@ impl<'a, 'b> Out<'a, 'b> {
         self.push(Decimal::new(n).as_bytes());
     }
 
-    fn style(&mut self, sequence: impl AsRef<[u8]>) {
-        if self.color {
-            self.push(sequence);
+    fn style(&mut self, style: Style) {
+        self.style = style;
+        if !self.color {
+            return;
+        }
+        match style {
+            Style::Code(sequence) => self.raw(sequence),
+            // Such as `\x1b[1;34m`.
+            Style::BoldAccent => {
+                let [.., tens, units, _] = self.accent;
+                self.raw([0x1b, b'[', b'1', b';', tens, units, b'm']);
+            }
         }
     }
 
-    fn dim(&mut self, text: &str) {
-        self.style(DIM);
+    fn styled(&mut self, style: Style, text: &[u8]) {
+        self.style(style);
         self.push(text);
-        self.style(RESET);
+        self.style(Style::Code(RESET));
     }
 
-    /// The start of a bold run in the accent colour: `\x1b[1;34m`.
-    fn bold_accent(&mut self) {
-        let [.., tens, units, _] = self.accent;
-        self.style([0x1b, b'[', b'1', b';', tens, units, b'm']);
+    fn dim(&mut self, text: &str) {
+        self.styled(Style::Code(DIM), text.as_bytes());
     }
 
     /// A key in the accent colour, and the space after it.
     fn key(&mut self, key: &str) {
         if !self.color {
-            return self.push(key);
+            return self.raw(key);
         }
         let mut label = *b"\x1b[00m        \x1b[0m ";
         label[..5].copy_from_slice(&self.accent);
         label[5..13].copy_from_slice(&key.as_bytes()[..8]);
-        self.push(label);
+        self.raw(label);
     }
 }
 
 fn write_line(out: &mut Out, line: Line, sys: &System) {
     match line {
         Line::Title => {
-            out.bold_accent();
-            out.push(sys.user);
-            out.style(RESET);
+            out.styled(Style::BoldAccent, sys.user);
             out.dim("@");
-            out.bold_accent();
-            out.push(sys.host);
-            out.style(RESET);
+            out.styled(Style::BoldAccent, sys.host);
         }
         Line::Rule => {
-            out.style(GREY);
-            let mut cells = chars(sys.user) + 1 + chars(sys.host);
+            out.style(Style::Code(GREY));
+            let mut cells = (chars(sys.user) + 1 + chars(sys.host)).min(out.room);
             while cells > 0 {
                 let run = cells.min(RULE.len() / '─'.len_utf8());
-                out.push(&RULE[..run * '─'.len_utf8()]);
+                out.raw(&RULE[..run * '─'.len_utf8()]);
                 cells -= run;
             }
-            out.style(RESET);
+            out.style(Style::Code(RESET));
         }
         Line::Field(key, value) => {
             out.key(key);
             write_value(out, value);
         }
         Line::Blank => {}
-        Line::Swatches(row) => out.push(row),
+        Line::Swatches(row) => {
+            let fit = (out.room / chars(SWATCH.as_bytes())).min(8);
+            out.raw(&row.as_bytes()[..row.len() / 8 * fit]);
+            out.raw(RESET);
+        }
     }
-}
-
-/// The number of characters in UTF-8 `text`: every byte but the continuation bytes.
-fn chars(text: &[u8]) -> usize {
-    text.iter().filter(|&&b| b & 0xc0 != 0x80).count()
 }
 
 fn write_value(out: &mut Out, value: Value) {
@@ -290,14 +414,14 @@ fn write_memory(out: &mut Out, mem: &Memory) {
     }
     out.push(" GiB ");
     // Green, then yellow, then red as memory fills.
-    out.style(match percent {
+    out.style(Style::Code(match percent {
         0..=59 => "\x1b[32m",
         60..=84 => "\x1b[33m",
         _ => "\x1b[31m",
-    });
+    }));
     out.num(percent);
     out.push("%");
-    out.style(RESET);
+    out.style(Style::Code(RESET));
 }
 
 #[cfg(test)]
@@ -309,7 +433,11 @@ mod tests {
     }
 
     fn composed(sys: &System, logo: &Logo, color: bool) -> String {
-        pushed(|to| compose(to, sys, logo, color))
+        composed_in(sys, logo, color, None)
+    }
+
+    fn composed_in(sys: &System, logo: &Logo, color: bool, columns: Option<usize>) -> String {
+        pushed(|to| compose(to, sys, logo, color, columns))
     }
 
     fn pushed(f: impl FnOnce(&mut Output)) -> String {
@@ -353,9 +481,14 @@ mod tests {
     fn drawn_rows(logo: &Logo, color: bool) -> Vec<String> {
         let art = drawn(logo);
         let mut codes = if color { art.color } else { art.plain }.iter();
-        let rows = (0..art.height)
-            .map(|_| rendered(|out| out.art_row(&mut codes)).strip_prefix('\n').unwrap().to_owned())
-            .collect();
+        let mut row = || {
+            rendered(|out| {
+                out.codes = codes.clone();
+                out.art_row();
+                codes = out.codes.clone();
+            })
+        };
+        let rows = (0..art.height).map(|_| row().strip_prefix('\n').unwrap().to_owned()).collect();
         assert_eq!(codes.len(), 0, "{} has rows left over", logo.name);
         rows
     }
@@ -460,6 +593,78 @@ mod tests {
         assert_eq!(text.matches('─').count(), 141);
     }
 
+    /// The info column of a fetch, once the art beside it has been checked and cut off.
+    fn column(text: &str, logo: &Logo, color: bool) -> Vec<String> {
+        let mut art = drawn_rows(logo, color).into_iter().map(|row| visible(&row)).peekable();
+        let width = MARGIN.len() + usize::from(drawn(logo).width);
+        let column = visible(text.strip_prefix('\n').unwrap().strip_suffix("\n\n").unwrap())
+            .split('\n')
+            .map(|row| {
+                let (beside, line) = row.split_at(char_index(row.as_bytes(), width).unwrap_or(row.len()));
+                if art.next_if(|art| art == beside).is_none() {
+                    assert_eq!(beside, " ".repeat(width), "{}", logo.name);
+                }
+                line.strip_prefix(GAP).unwrap_or(line).to_owned()
+            })
+            .collect();
+        assert_eq!(art.next(), None, "{} is cut short", logo.name);
+        column
+    }
+
+    #[test]
+    fn long_lines_continue_beside_the_art() {
+        let sys = System {
+            host: b"ip-172-31-22-14.eu-west-1.compute.internal",
+            os: Some(b"Fedora Linux 43 (Workstation Edition)"),
+            ..system()
+        };
+        let logo = crate::logo::by_name(b"fedora").unwrap();
+        let os_end = " ".repeat(KEY) + "Edition) " + ARCH;
+        for color in [false, true] {
+            let text = composed_in(&sys, logo, color, Some(80));
+            let mut shown = column(&text, logo, color);
+            shown.retain(|line| !line.is_empty() && !line.starts_with('█'));
+            assert_eq!(
+                shown,
+                [
+                    "ross@ip-172-31-22-14.eu-west-1.compute.in",
+                    "ternal",
+                    &"─".repeat(41),
+                    "os       Fedora Linux 43 (Workstation",
+                    &os_end,
+                    "kernel   6.17.1-arch1-1",
+                    "uptime   1d 1h 1m",
+                    "packages 1065 pacman · 12 flatpak",
+                    "shell    fish",
+                    "wm       niri (wayland)",
+                    "cpu      AMD Ryzen 7 3700X (16)",
+                    "memory   8.5 / 31.3 GiB 27%",
+                ]
+            );
+        }
+        // The style that the break interrupted is taken up again after it.
+        assert!(composed_in(&sys, logo, true, Some(80)).contains("   \x1b[1;34mternal\x1b[0m"));
+    }
+
+    #[test]
+    fn no_row_is_wider_than_the_terminal() {
+        let sys = System { os: Some(b"Fedora Linux 43 (Workstation Edition)"), ..system() };
+        for logo in LOGOS {
+            let narrowest = MARGIN.len() + usize::from(drawn(logo).width) + GAP.len() + NARROWEST;
+            for color in [false, true] {
+                for columns in narrowest..120 {
+                    let text = composed_in(&sys, logo, color, Some(columns));
+                    let widest = visible(&text).lines().map(|row| row.chars().count()).max().unwrap();
+                    assert!(widest <= columns, "{} is {widest} wide in {columns}", logo.name);
+                    column(&text, logo, color);
+                }
+                let unbroken = composed(&sys, logo, color);
+                assert_eq!(composed_in(&sys, logo, color, Some(120)), unbroken);
+                assert_eq!(composed_in(&sys, logo, color, Some(narrowest - 1)), unbroken);
+            }
+        }
+    }
+
     #[test]
     fn uptime_drops_leading_zero_units() {
         assert_eq!(rendered(|out| write_uptime(out, 59)), "0m");
@@ -493,8 +698,6 @@ mod tests {
         );
         assert_eq!(rendered(|out| out.key("os       ")), "os       ");
         assert_eq!(PALETTE[0].matches("███ ").count(), 8);
-        assert!(
-            PALETTE[1].starts_with("\x1b[90m███ \x1b[91m") && PALETTE[1].ends_with("\x1b[97m███ \x1b[0m")
-        );
+        assert!(PALETTE[1].starts_with("\x1b[90m███ \x1b[91m") && PALETTE[1].ends_with("\x1b[97m███ "));
     }
 }

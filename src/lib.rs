@@ -19,6 +19,7 @@ mod output;
 mod render;
 pub mod sys;
 mod term;
+mod wrap;
 
 use arena::Arena;
 use output::Output;
@@ -84,7 +85,7 @@ pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>, arena: &mut Arena) -> i
     let logo = forced_logo.unwrap_or_else(|| logo::detect(sys.os_id, sys.os_id_like));
     let color = sys::var("NO_COLOR").is_none_or(<[u8]>::is_empty);
     let mut out = Output::new(1, arena.scratch(usize::MAX));
-    render::compose(&mut out, &sys, logo, color);
+    render::compose(&mut out, &sys, logo, color, sys::columns(1));
     out.flush();
     SUCCESS
 }
