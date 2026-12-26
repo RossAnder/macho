@@ -332,8 +332,11 @@ fn desktop() -> Option<Desktop> {
 }
 
 fn cpu(arena: &mut Arena) -> Option<Cpu> {
-    let name = cpu_brand(arena).or_else(|| cpu_model_from_proc(arena))?;
-    Some(Cpu { name: clean_cpu_name(name), threads: online_cpus(arena) })
+    let name = match cpu_brand(arena) {
+        Some(brand) => clean_cpu_name(brand),
+        None => cpu_from_proc(arena)?,
+    };
+    Some(Cpu { name, threads: online_cpus(arena) })
 }
 
 /// The brand string straight from the processor: no syscalls at all.
@@ -362,14 +365,96 @@ fn cpu_brand(_: &mut Arena) -> Option<&'static mut [u8]> {
     None
 }
 
-fn cpu_model_from_proc(arena: &mut Arena) -> Option<&'static mut [u8]> {
-    // The model sits in the first processor's block, so one read is enough and spares
+fn cpu_from_proc(arena: &mut Arena) -> Option<&'static [u8]> {
+    // A model sits in the first processor's block, so one read is enough and spares
     // the kernel from formatting every core.
     let text = sys::read_start(arena, c"/proc/cpuinfo", 4096)?;
-    text.split_mut(|&b| b == b'\n').find_map(|line| {
+    let cores = if cfg!(target_arch = "aarch64") { arm_cores(arena, text) } else { None };
+    let model = text.split_mut(|&b| b == b'\n').find_map(|line| {
         let colon = sys::find_byte(line, b':')?;
         matches!(line[..colon].trim_ascii(), b"model name" | b"Hardware" | b"Model")
             .then(|| &mut line[colon + 1..])
+    });
+    model.map(clean_cpu_name).or(cores)
+}
+
+/// Names each kind of core in an Arm `/proc/cpuinfo`, such as `Cortex-A55 + Cortex-A76`.
+/// The kernel gives no model there, only the codes of every core's designer and part.
+fn arm_cores(arena: &mut Arena, cpuinfo: &[u8]) -> Option<&'static [u8]> {
+    let names = arena.scratch(128);
+    let (mut designer, mut len) = (&b""[..], 0);
+    for line in cpuinfo.split(|&b| b == b'\n') {
+        let Some(colon) = sys::find_byte(line, b':') else { continue };
+        let value = line[colon + 1..].trim_ascii();
+        match line[..colon].trim_ascii() {
+            b"CPU implementer" => designer = value,
+            b"CPU part" => {
+                let Some(name) = arm_core(designer, value).map(str::as_bytes) else { continue };
+                if names[..len].split(|&b| b == b'+').any(|known| known.trim_ascii() == name) {
+                    continue;
+                }
+                let plus: &[u8] = if len == 0 { b"" } else { b" + " };
+                let end = len + plus.len() + name.len();
+                let Some(room) = names.get_mut(len..end) else { break };
+                room[..plus.len()].copy_from_slice(plus);
+                room[plus.len()..].copy_from_slice(name);
+                len = end;
+            }
+            _ => {}
+        }
+    }
+    if len == 0 { None } else { arena.take(len).map(|names| &*names) }
+}
+
+/// The 64-bit cores Linux is likely to meet, by the codes util-linux's `lscpu-arm.c` lists.
+/// Apple's go by their chip, which has two kinds of its own.
+fn arm_core(designer: &[u8], part: &[u8]) -> Option<&'static str> {
+    Some(match (designer, part) {
+        (b"0x41", b"0xd02") => "Cortex-A34",
+        (b"0x41", b"0xd04") => "Cortex-A35",
+        (b"0x41", b"0xd03") => "Cortex-A53",
+        (b"0x41", b"0xd05") => "Cortex-A55",
+        (b"0x41", b"0xd07") => "Cortex-A57",
+        (b"0x41", b"0xd06") => "Cortex-A65",
+        (b"0x41", b"0xd08") => "Cortex-A72",
+        (b"0x41", b"0xd09") => "Cortex-A73",
+        (b"0x41", b"0xd0a") => "Cortex-A75",
+        (b"0x41", b"0xd0b") => "Cortex-A76",
+        (b"0x41", b"0xd0e") => "Cortex-A76AE",
+        (b"0x41", b"0xd0d") => "Cortex-A77",
+        (b"0x41", b"0xd41") => "Cortex-A78",
+        (b"0x41", b"0xd42") => "Cortex-A78AE",
+        (b"0x41", b"0xd4b") => "Cortex-A78C",
+        (b"0x41", b"0xd8f") => "Cortex-A320",
+        (b"0x41", b"0xd46") => "Cortex-A510",
+        (b"0x41", b"0xd80") => "Cortex-A520",
+        (b"0x41", b"0xd47") => "Cortex-A710",
+        (b"0x41", b"0xd4d") => "Cortex-A715",
+        (b"0x41", b"0xd81") => "Cortex-A720",
+        (b"0x41", b"0xd87") => "Cortex-A725",
+        (b"0x41", b"0xd44") => "Cortex-X1",
+        (b"0x41", b"0xd4c") => "Cortex-X1C",
+        (b"0x41", b"0xd48") => "Cortex-X2",
+        (b"0x41", b"0xd4e") => "Cortex-X3",
+        (b"0x41", b"0xd82") => "Cortex-X4",
+        (b"0x41", b"0xd85") => "Cortex-X925",
+        (b"0x41", b"0xd4a") => "Neoverse E1",
+        (b"0x41", b"0xd0c") => "Neoverse N1",
+        (b"0x41", b"0xd49") => "Neoverse N2",
+        (b"0x41", b"0xd8e") => "Neoverse N3",
+        (b"0x41", b"0xd40") => "Neoverse V1",
+        (b"0x41", b"0xd4f") => "Neoverse V2",
+        (b"0x41", b"0xd84") => "Neoverse V3",
+        (b"0x51", b"0x001" | b"0x002") => "Qualcomm Oryon",
+        (b"0x61", b"0x022" | b"0x023") => "Apple M1",
+        (b"0x61", b"0x024" | b"0x025") => "Apple M1 Pro",
+        (b"0x61", b"0x028" | b"0x029") => "Apple M1 Max",
+        (b"0x61", b"0x032" | b"0x033") => "Apple M2",
+        (b"0x61", b"0x034" | b"0x035") => "Apple M2 Pro",
+        (b"0x61", b"0x038" | b"0x039") => "Apple M2 Max",
+        (b"0x6d", b"0xd49") => "Azure Cobalt 100",
+        (b"0xc0", b"0xac3" | b"0xac4") => "AmpereOne",
+        _ => return None,
     })
 }
 
@@ -530,6 +615,31 @@ mod tests {
                 .collect();
             assert_eq!(cleaned(&s), reference(&s), "{s:?}");
         }
+    }
+
+    #[test]
+    fn arm_cores_are_named_by_their_codes() {
+        let named = |codes: &[(&str, &str)]| {
+            let cpuinfo: String = codes
+                .iter()
+                .enumerate()
+                .map(|(cpu, (designer, part))| {
+                    format!(
+                        "processor\t: {cpu}\nBogoMIPS\t: 50.00\nFeatures\t: fp asimd\nCPU implementer\t: {designer}\n\
+                         CPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: {part}\nCPU revision\t: 1\n\n"
+                    )
+                })
+                .collect();
+            arm_cores(&mut arena(), cpuinfo.as_bytes()).map(|names| str::from_utf8(names).unwrap())
+        };
+        assert_eq!(named(&[("0x41", "0xd0c"); 4]), Some("Neoverse N1"));
+        let (little, big) = (("0x41", "0xd05"), ("0x41", "0xd0b"));
+        assert_eq!(named(&[little, little, big, big, little]), Some("Cortex-A55 + Cortex-A76"));
+        assert_eq!(named(&[("0x61", "0x022"), ("0x61", "0x023")]), Some("Apple M1"));
+        // The same part is another core from another designer.
+        assert_eq!(named(&[("0x6d", "0xd49")]), Some("Azure Cobalt 100"));
+        assert_eq!(named(&[("0x41", "0xfff"), ("0x99", "0xd0c")]), None);
+        assert_eq!(named(&[]), None);
     }
 
     #[test]

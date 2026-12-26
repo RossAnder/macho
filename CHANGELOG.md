@@ -10,6 +10,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - System fetch: user and host, OS, kernel, uptime, packages (pacman, dpkg, apk, xbps,
   flatpak, nix), shell, window manager, terminal, CPU and memory, read without
   spawning processes.
+- On Arm, where the kernel gives no CPU model, the cores are named from their codes,
+  such as `Neoverse N1` or `Cortex-A55 + Cortex-A76`.
 - Half-block pixel logos in the terminal's own palette, drawn in the style of Game Boy
   sprites, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and listed with
   `--list-logos`. None is wider than 36 columns, which leaves room for the text beside
