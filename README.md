@@ -28,8 +28,8 @@ one static binary.
   arena, and draws logos that were rendered at compile time. See the
   [benchmarks](#benchmarks).
 - **Solid logos.** Logos are small pixel bitmaps drawn with half-block characters, so
-  each terminal cell holds two pixels, and shaded logos dither into their bright colour
-  down their height.
+  each terminal cell holds two pixels. The art is in the style of Game Boy sprites: a
+  dark outline, a few tones, and checkerboard dither between them.
 - **Themed by your terminal.** Logo colours are ANSI palette indices rather than fixed
   RGB, so the art takes on whatever theme your terminal runs.
 - **Quiet.** A missing source drops its line instead of printing an error, and
@@ -103,7 +103,7 @@ the same egg looks like this in eggshell:
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/egg-light.png">
-  <img src="assets/egg-dark.png" width="664" alt="macho --logo egg: a cracked pixel-art egg with yolk running down its side, next to the system info">
+  <img src="assets/egg-dark.png" width="664" alt="macho --logo egg: a cracked pixel-art egg with yolk running down its side and a piece of its shell beside it, next to the system info">
 </picture>
 
 ## License

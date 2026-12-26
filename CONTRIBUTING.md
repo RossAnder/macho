@@ -30,10 +30,14 @@ its link flags, so a plain `cargo build` or `cargo install` produces it.
 
 1. Draw the bitmap in `logos/<name>.txt`. The format (`.` for empty, `1`–`9` for
    colour slots, two rows per terminal line) is described at the top of `src/logo.rs`.
-   Pad every row to the same width.
+   Pad every row to the same width, and stay within 42 columns and 32 rows so the info
+   column still fits an 80-column terminal. To match the other logos, draw it like a
+   Game Boy sprite: a one-pixel outline in colour 0, about four tones with checkerboard
+   dither between them, and light from the top left.
 2. Add a `logo!` entry to `LOGOS` in `src/logo.rs` with the `os-release` IDs it stands
    for and its colour slots as ANSI palette indices. The first colour also accents the
-   info column.
+   info column. Pass `shaded: false` when the bitmap carries its own lighting, as every
+   built-in logo does; otherwise colours 1–7 fade into their bright twins down the logo.
 3. `cargo test` checks that every logo renders rectangular and uses only defined
    colours. `build.rs` pre-renders the coloured art with the same code, so there is
    nothing else to regenerate. Then look at it in a light and a dark theme:

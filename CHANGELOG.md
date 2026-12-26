@@ -10,13 +10,14 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - System fetch: user and host, OS, kernel, uptime, packages (pacman, dpkg, apk, xbps,
   flatpak, nix), shell, window manager, terminal, CPU and memory, read without
   spawning processes.
-- Half-block pixel logos in the terminal's own palette, chosen from `os-release`
-  `ID`/`ID_LIKE` or with `--logo`, and listed with `--list-logos`.
+- Half-block pixel logos in the terminal's own palette, drawn in the style of Game Boy
+  sprites, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and listed with
+  `--list-logos`.
 - `NO_COLOR` support.
 - A static binary that links neither the standard library nor libc, for x86-64 and
   aarch64 Linux.
 - Logos are drawn with as few colour changes as their pixels allow, flipping half-block
-  glyphs instead of switching colours, which cuts the output by 9–25%.
+  glyphs instead of switching colours, which makes them 7–33% smaller to print.
 - Package databases of any size are counted quickly: a large dpkg, apk or xbps
   database is mapped and searched in place rather than read through a buffer, which
   cuts a fetch over a 3.5 MB dpkg status file from 1.7 ms to 0.4 ms.

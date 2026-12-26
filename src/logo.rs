@@ -3,8 +3,9 @@
 //!
 //! Bitmaps live in `logos/<name>.txt`: `.` is empty and `1`–`9` index into the
 //! logo's `colors`, which are ANSI palette indices so the art follows the terminal
-//! theme. In shaded logos, normal colours 1–7 dither into their bright twins down
-//! the height of their slot; flat logos carry their own lighting in the bitmap.
+//! theme. The built-in logos are drawn like Game Boy sprites and carry their own
+//! lighting in the bitmap (`shaded: false`). In shaded logos, normal colours 1–7 dither
+//! into their bright twins down the height of their slot instead.
 
 /// The blank columns left of a logo, and between it and the text beside it. build.rs
 /// draws both into each row.
@@ -46,17 +47,17 @@ macro_rules! logo {
 const FALLBACK: &str = "linux";
 
 pub(crate) const LOGOS: &[Logo] = &[
-    logo!("arch", ids: ["arch", "archarm"], colors: [4]),
-    logo!("alpine", ids: ["alpine"], colors: [4]),
-    logo!("debian", ids: ["debian"], colors: [1]),
-    logo!("endeavouros", ids: ["endeavouros"], colors: [5]),
-    logo!("fedora", ids: ["fedora"], colors: [4]),
-    logo!("nixos", ids: ["nixos"], colors: [4]),
-    logo!("ubuntu", ids: ["ubuntu"], colors: [1]),
-    logo!("void", ids: ["void"], colors: [2]),
-    logo!("linux", ids: [], colors: [3, 8, 15]),
-    logo!("windows", ids: [], colors: [4, 1, 2, 3, 0]),
-    logo!("egg", ids: [], colors: [3, 11, 15, 7, 8, 0], shaded: false),
+    logo!("arch", ids: ["arch", "archarm"], colors: [4, 0, 12, 15], shaded: false),
+    logo!("alpine", ids: ["alpine"], colors: [4, 0, 7, 8, 12, 15], shaded: false),
+    logo!("debian", ids: ["debian"], colors: [1, 0, 9, 15], shaded: false),
+    logo!("endeavouros", ids: ["endeavouros"], colors: [5, 0, 1, 4, 9, 12, 13, 15], shaded: false),
+    logo!("fedora", ids: ["fedora"], colors: [4, 0, 7, 12, 15], shaded: false),
+    logo!("nixos", ids: ["nixos"], colors: [4, 0, 6, 12, 15], shaded: false),
+    logo!("ubuntu", ids: ["ubuntu"], colors: [1, 0, 9, 15], shaded: false),
+    logo!("void", ids: ["void"], colors: [2, 0, 10, 15], shaded: false),
+    logo!("linux", ids: [], colors: [3, 0, 7, 8, 11, 15], shaded: false),
+    logo!("windows", ids: [], colors: [4, 0, 1, 2, 9, 10, 11, 12, 15], shaded: false),
+    logo!("egg", ids: [], colors: [3, 0, 7, 8, 11, 15], shaded: false),
 ];
 
 pub fn by_name(name: &[u8]) -> Option<&'static Logo> {

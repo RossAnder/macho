@@ -44,8 +44,8 @@ impl Logo {
             _ => None,
         };
 
-        // Each slot shades over its own rows, so separate shapes (the Windows panes)
-        // each get a full gradient.
+        // Each slot shades over its own rows, so separate shapes each get a full
+        // gradient.
         let mut spans = [(usize::MAX, 0); 9];
         for (y, row) in rows.iter().enumerate() {
             for x in 0..row.len() {
