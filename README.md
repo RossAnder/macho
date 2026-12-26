@@ -88,9 +88,9 @@ To add your own, see [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-logo).
   <img src="assets/bench-dark.png" alt="Bar chart of mean time to print one fetch: macho and microfetch both well under a millisecond, then macchina, fastfetch, pfetch and neofetch two to three orders of magnitude slower">
 </picture>
 
-On the machine above (2026-12-02), macho printed a fetch in 0.15 ms, about 5% quicker
+On the machine above (2026-12-26), macho printed a fetch in 0.17 ms, about 5% quicker
 than microfetch while also counting packages and finding the shell, terminal and
-desktop, and roughly 180–1190× faster than macchina, fastfetch, pfetch and neofetch,
+desktop, and roughly 175–1080× faster than macchina, fastfetch, pfetch and neofetch,
 including fastfetch limited to the same fields. Method, versions and the full table
 are in [docs/benchmarks.md](docs/benchmarks.md); `scripts/bench.sh` reruns it on your
 machine.
