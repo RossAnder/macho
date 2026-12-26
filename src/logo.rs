@@ -7,9 +7,8 @@
 //! lighting in the bitmap (`shaded: false`). In shaded logos, normal colours 1–7 dither
 //! into their bright twins down the height of their slot instead.
 
-/// The blank columns left of a logo, and between it and the text beside it. build.rs
-/// draws both into each row.
-#[cfg(any(test, not(prerendered)))]
+/// The blank columns left of a logo, which build.rs draws into each row, and between it
+/// and the text beside it.
 pub const MARGIN: &str = "  ";
 pub const GAP: &str = "   ";
 
@@ -46,7 +45,8 @@ macro_rules! logo {
 
 const FALLBACK: &str = "linux";
 
-pub(crate) const LOGOS: &[Logo] = &[
+/// A static, so that a logo can be told by its address.
+pub(crate) static LOGOS: &[Logo] = &[
     logo!("arch", ids: ["arch", "archarm"], colors: [4, 0, 12, 15], shaded: false),
     logo!("alpine", ids: ["alpine"], colors: [4, 0, 7, 8, 12, 15], shaded: false),
     logo!("debian", ids: ["debian"], colors: [1, 0, 9, 15], shaded: false),
@@ -61,7 +61,12 @@ pub(crate) const LOGOS: &[Logo] = &[
 ];
 
 pub fn by_name(name: &[u8]) -> Option<&'static Logo> {
-    LOGOS.iter().find(|l| l.name.as_bytes().eq_ignore_ascii_case(name))
+    LOGOS.iter().find(|l| same_name(l.name, name))
+}
+
+#[inline(never)]
+fn same_name(known: &str, name: &[u8]) -> bool {
+    known.as_bytes().eq_ignore_ascii_case(name)
 }
 
 pub fn names() -> impl Iterator<Item = &'static str> {
@@ -73,9 +78,7 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 pub fn detect(id: &[u8], id_like: &[u8]) -> &'static Logo {
     core::iter::once(id)
         .chain(id_like.split(u8::is_ascii_whitespace))
-        .find_map(|id| {
-            LOGOS.iter().find(|l| l.ids.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(id)))
-        })
+        .find_map(|id| LOGOS.iter().find(|l| l.ids.iter().any(|known| same_name(known, id))))
         .or_else(|| by_name(FALLBACK.as_bytes()))
         .expect("the fallback logo is in the table")
 }

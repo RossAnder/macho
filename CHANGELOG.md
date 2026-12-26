@@ -15,16 +15,16 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--list-logos`.
 - `NO_COLOR` support.
 - A static binary that links neither the standard library nor libc, for x86-64 and
-  aarch64 Linux.
+  aarch64 Linux. On x86-64 it is 33 KB (2026-12-26, `cargo build --release`): the drawn
+  logos are coded as pieces of text they share, one block of memory stands in for an
+  allocator, and a release build reports a panic without its message.
 - Logos are drawn with as few colour changes as their pixels allow, flipping half-block
   glyphs instead of switching colours, which makes them 7–33% smaller to print.
 - Package databases of any size are counted quickly: a large dpkg, apk or xbps
   database is mapped and searched in place rather than read through a buffer, which
-  cuts a fetch over a 3.5 MB dpkg status file from 1.7 ms to 0.4 ms.
+  cuts a fetch over a 3.5 MB dpkg status file from 1.7 ms to 0.3 ms.
 - dpkg counts every installed package, including those on hold.
 - A fetch is put together in one buffer and written with one `write`, and the probes
-  work on bytes, without allocating or checking UTF-8. That takes a third of the
-  instructions and six system calls out of a fetch, and the binary, which no longer
-  carries the logo bitmaps it never draws, is 28% smaller.
+  work on bytes, without allocating or checking UTF-8.
 
 [Unreleased]: https://github.com/RossAnder/macho/commits/master

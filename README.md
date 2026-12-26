@@ -47,8 +47,8 @@ cargo install --locked --git https://github.com/RossAnder/macho
 That builds the same static binary as a checkout does. macho runs on Linux, on x86-64
 and aarch64.
 
-With a nightly toolchain, `cargo +nightly tiny` makes the same binary about a seventh
-smaller, by rebuilding `core` and `alloc` for size (it needs
+With a nightly toolchain, `cargo +nightly tiny` makes the same binary about a tenth
+smaller, by rebuilding `core` for size (it needs
 `rustup component add rust-src --toolchain nightly`). It starts no faster. The binary
 lands in `target/x86_64-unknown-linux-gnu/tiny/`.
 

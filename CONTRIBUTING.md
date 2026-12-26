@@ -21,10 +21,12 @@ other one; CI builds, tests and runs both.
 ## How it fits together
 
 The code lives in the library (`src/lib.rs`), which is `no_std` so the binary can link
-without the standard library, but builds with std under `cargo test`. The binary
-(`src/main.rs`, `src/rt.rs`) adds only what a C runtime would otherwise: the entry
-point, the `mem*` functions, the allocator and the panic handler. `build.rs` passes
-its link flags, so a plain `cargo build` or `cargo install` produces it.
+without the standard library, but builds with std under `cargo test`. It does without
+`alloc` too: what a fetch reads goes into one block of memory (`src/arena.rs`). The
+binary (`src/main.rs`, `src/rt.rs`) adds only what a C runtime would otherwise: the
+entry point, the `mem*` functions and the panic handler. Only a debug build prints a
+panic's message. `build.rs` passes the link flags, so a plain `cargo build` or
+`cargo install` produces the binary.
 
 ## Adding a logo
 

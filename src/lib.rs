@@ -1,24 +1,27 @@
 //! macho's internals, split from the binary so tests can run with std. This is not a
 //! stable API.
 //!
-//! Nothing here links std or libc: `sys` talks to the kernel directly, and the binary
-//! supplies the process entry point, allocator and panic handler.
+//! Nothing here links std, `alloc` or libc: `sys` talks to the kernel directly, `arena`
+//! hands out memory, and the binary supplies the process entry point and panic handler.
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(test)]
 extern crate alloc;
 
-pub mod bump;
+pub mod arena;
 #[cfg(test)]
 mod draw;
 mod info;
 mod logo;
 mod num;
+mod output;
 mod render;
 pub mod sys;
 mod term;
 
-use alloc::vec::Vec;
+use arena::Arena;
+use output::Output;
 
 const SUCCESS: i32 = 0;
 const FAILURE: i32 = 1;
@@ -37,22 +40,23 @@ Colour is disabled when NO_COLOR is set.
 ";
 
 /// Runs macho with its arguments (not including the program name) and returns the exit
-/// status. A closed pipe (`macho | head`) ends the process by SIGPIPE, as for a C tool.
-pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
+/// status. `arena` holds what a fetch reads, and then its text. A closed pipe
+/// (`macho | head`) ends the process by SIGPIPE, as for a C tool.
+pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>, arena: &mut Arena) -> i32 {
     let mut forced_logo = None;
     while let Some(arg) = args.next() {
         match arg {
             b"-l" | b"--logo" => match args.next() {
                 Some(name) => forced_logo = Some(name),
-                None => return fail(&[b"--logo needs a name (see --list-logos)"]),
+                None => return fail(arena, &[b"--logo needs a name (see --list-logos)"]),
             },
             b"--list-logos" => {
-                let mut names = Vec::new();
+                let mut out = Output::new(1, arena.scratch(usize::MAX));
                 for name in logo::names() {
-                    names.extend_from_slice(name.as_bytes());
-                    names.push(b'\n');
+                    out.push(name.as_bytes());
+                    out.push(b"\n");
                 }
-                sys::write_all(1, &names);
+                out.flush();
                 return SUCCESS;
             }
             b"-h" | b"--help" => {
@@ -65,26 +69,32 @@ pub fn run<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i32 {
             }
             _ => match arg.strip_prefix(b"--logo=") {
                 Some(name) => forced_logo = Some(name),
-                None => return fail(&[b"unknown argument '", arg, b"' (try --help)"]),
+                None => return fail(arena, &[b"unknown argument '", arg, b"' (try --help)"]),
             },
         }
     }
 
     // A logo that does not exist is refused before anything is read for it.
     let forced_logo = match forced_logo.map(|name| logo::by_name(name).ok_or(name)) {
-        Some(Err(name)) => return fail(&[b"unknown logo '", name, b"' (try --list-logos)"]),
+        Some(Err(name)) => return fail(arena, &[b"unknown logo '", name, b"' (try --list-logos)"]),
         Some(Ok(logo)) => Some(logo),
         None => None,
     };
-    let sys = info::System::gather();
+    let sys = info::System::gather(arena);
     let logo = forced_logo.unwrap_or_else(|| logo::detect(sys.os_id, sys.os_id_like));
     let color = sys::var("NO_COLOR").is_none_or(<[u8]>::is_empty);
-    render::print(1, &sys, logo, color);
+    let mut out = Output::new(1, arena.scratch(usize::MAX));
+    render::compose(&mut out, &sys, logo, color);
+    out.flush();
     SUCCESS
 }
 
 /// Reports an error, whose parts are written as they are: an argument need not be UTF-8.
-fn fail(msg: &[&[u8]]) -> i32 {
-    sys::write_all(2, &[b"macho: ", &msg.concat()[..], b"\n"].concat());
+fn fail(arena: &mut Arena, msg: &[&[u8]]) -> i32 {
+    let mut out = Output::new(2, arena.scratch(usize::MAX));
+    out.push(b"macho: ");
+    msg.iter().for_each(|part| out.push(part));
+    out.push(b"\n");
+    out.flush();
     FAILURE
 }

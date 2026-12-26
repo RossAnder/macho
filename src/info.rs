@@ -6,17 +6,16 @@
 //! Text stays as the bytes it arrived in. Nothing a fetch does with it needs UTF-8,
 //! and checking it would cost more than reading it.
 
-use alloc::vec::Vec;
 use core::ffi::CStr;
-use core::mem::MaybeUninit;
 
+use crate::arena::Arena;
 use crate::num::{self, Decimal};
 use crate::sys;
 
 pub const ARCH: &str = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
 
 /// What a fetch shows. The text lives for the rest of the process: it is the
-/// environment's own, or sits in memory that is never freed.
+/// environment's own, or sits in the arena.
 pub struct System {
     pub user: &'static [u8],
     pub host: &'static [u8],
@@ -53,31 +52,26 @@ pub struct Memory {
 }
 
 impl System {
-    pub fn gather() -> Self {
-        let os = os_release();
-        let (shell, terminal) = shell_and_terminal();
-        let uts = sys::uname();
+    pub fn gather(arena: &mut Arena) -> Self {
+        let os = os_release(arena);
+        let (shell, terminal) = shell_and_terminal(arena);
+        let uts = sys::uname(arena);
         Self {
-            user: user(),
-            host: host(uts.as_ref().map(sys::Uname::nodename)),
+            user: user(arena),
+            host: host(arena, uts.as_ref().map(sys::Uname::nodename)),
             os: os.name,
             os_id: os.id,
             os_id_like: os.id_like,
-            kernel: uts.as_ref().map(sys::Uname::release).filter(|k| !k.is_empty()).map(keep),
+            kernel: uts.as_ref().map(sys::Uname::release).filter(|k| !k.is_empty()),
             uptime_secs: sys::uptime_secs(),
-            packages: packages(),
+            packages: packages(arena),
             shell,
             desktop: desktop(),
             terminal,
-            cpu: cpu(),
-            memory: memory(),
+            cpu: cpu(arena),
+            memory: memory(arena),
         }
     }
-}
-
-/// Copies `bytes` to memory that is never freed.
-fn keep(bytes: &[u8]) -> &'static [u8] {
-    bytes.to_vec().leak()
 }
 
 /// An environment variable that is set to something.
@@ -85,31 +79,21 @@ fn var(key: &str) -> Option<&'static [u8]> {
     sys::var(key).filter(|v| !v.is_empty())
 }
 
-fn user() -> &'static [u8] {
-    var("USER").or_else(|| var("LOGNAME")).or_else(user_from_passwd).unwrap_or(b"user")
+fn user(arena: &mut Arena) -> &'static [u8] {
+    var("USER").or_else(|| var("LOGNAME")).or_else(|| user_from_passwd(arena)).unwrap_or(b"user")
 }
 
-fn user_from_passwd() -> Option<&'static [u8]> {
+fn user_from_passwd(arena: &mut Arena) -> Option<&'static [u8]> {
     let uid = Decimal::new(sys::getuid().into());
-    let mut user = None;
-    sys::for_each_line(c"/etc/passwd", |line| {
-        let mut fields = line.split(|&b| b == b':');
-        let name = fields.next();
-        if fields.nth(1) == Some(uid.as_bytes()) {
-            user = name.map(keep);
-        }
-        user.is_none()
-    });
-    user
+    let mut fields = |line: &[u8]| line.split(|&b| b == b':').nth(2) == Some(uid.as_bytes());
+    sys::find_line(arena, c"/etc/passwd", &mut fields)?.split(|&b| b == b':').next()
 }
 
-fn host(node: Option<&[u8]>) -> &'static [u8] {
+fn host(arena: &mut Arena, node: Option<&'static [u8]>) -> &'static [u8] {
     node.filter(|n| !n.is_empty() && *n != b"(none)")
-        .map(keep)
         .or_else(|| {
-            let mut buf = [MaybeUninit::uninit(); 256];
-            let name = sys::read_prefix(c"/etc/hostname", &mut buf)?.trim_ascii();
-            (!name.is_empty()).then(|| keep(name))
+            let name = sys::read_start(arena, c"/etc/hostname", 256)?.trim_ascii();
+            (!name.is_empty()).then_some(name)
         })
         .or_else(|| var("HOSTNAME"))
         .unwrap_or(b"localhost")
@@ -122,10 +106,12 @@ struct OsRelease<'a> {
     id_like: &'a [u8],
 }
 
-fn os_release() -> OsRelease<'static> {
-    sys::read_small(c"/etc/os-release")
-        .or_else(|| sys::read_small(c"/usr/lib/os-release"))
-        .map(parse_os_release)
+fn os_release(arena: &mut Arena) -> OsRelease<'static> {
+    const MAX: usize = 8192;
+    [c"/etc/os-release", c"/usr/lib/os-release"]
+        .into_iter()
+        .find_map(|path| sys::read_start(arena, path, MAX).filter(|text| text.len() < MAX))
+        .map(|text| parse_os_release(text))
         .unwrap_or_default()
 }
 
@@ -157,32 +143,29 @@ fn parse_os_release(text: &[u8]) -> OsRelease<'_> {
     }
 }
 
-fn packages() -> [(&'static str, usize); 6] {
+fn packages(arena: &mut Arena) -> [(&'static str, usize); 6] {
     let home = sys::var("HOME").unwrap_or_default();
-    let in_home = |rest: &[u8]| sys::path(&[home, rest]);
     [
-        ("pacman", count_dirs(c"/var/lib/pacman/local")),
+        ("pacman", count_dirs(arena, c"/var/lib/pacman/local")),
         // A status line ends this way for every package that is installed, whether it is
         // wanted, held or on its way out.
-        ("dpkg", sys::count_in_file(c"/var/lib/dpkg/status", b" ok installed\n", 1)),
+        ("dpkg", sys::count_in_file(arena, c"/var/lib/dpkg/status", b" ok installed\n", 1)),
         // Each package's record has one `P:` line, after its checksum.
-        ("apk", sys::count_in_file(c"/lib/apk/db/installed", b"\nP:", 0)),
-        ("xbps", xbps()),
-        (
-            "flatpak",
-            count_dirs(c"/var/lib/flatpak/app")
-                + in_home(b"/.local/share/flatpak/app").map_or(0, |p| count_dirs(&p)),
-        ),
+        ("apk", sys::count_in_file(arena, c"/lib/apk/db/installed", b"\nP:", 0)),
+        ("xbps", xbps(arena)),
+        ("flatpak", {
+            let user = sys::path(arena, &[home, b"/.local/share/flatpak/app"]);
+            count_dirs(arena, c"/var/lib/flatpak/app") + user.map_or(0, |path| count_dirs(arena, path))
+        }),
         // Each element of a `nix profile` manifest lists its store paths.
-        (
-            "nix",
-            in_home(b"/.nix-profile/manifest.json")
-                .map_or(0, |p| sys::count_in_file(&p, b"\"storePaths\"", 6)),
-        ),
+        ("nix", {
+            let manifest = sys::path(arena, &[home, b"/.nix-profile/manifest.json"]);
+            manifest.map_or(0, |path| sys::count_in_file(arena, path, b"\"storePaths\"", 6))
+        }),
     ]
 }
 
-fn count_dirs(path: &CStr) -> usize {
+fn count_dirs(arena: &mut Arena, path: &CStr) -> usize {
     let Some(st) = sys::stat(path).filter(|st| st.is_dir) else { return 0 };
     // A directory's link count is 2 + its subdirectories on most filesystems, which
     // saves listing it. btrfs always reports 1, so fall back to counting entries.
@@ -190,20 +173,30 @@ fn count_dirs(path: &CStr) -> usize {
         return subdirs as usize;
     }
     let mut count = 0;
-    sys::for_each_entry(path, |name, kind| {
+    sys::for_each_entry(arena, path, &mut |name, kind| {
         count += usize::from(kind == sys::DT_DIR && name != b"." && name != b"..");
     });
     count
 }
 
-fn xbps() -> usize {
-    let mut pkgdb = None;
-    sys::for_each_entry(c"/var/db/xbps", |name, _| {
-        if pkgdb.is_none() && name.starts_with(b"pkgdb-") && name.ends_with(b".plist") {
-            pkgdb = sys::path(&[b"/var/db/xbps/", name]);
+fn xbps(arena: &mut Arena) -> usize {
+    // Such as `pkgdb-0.38.plist`; a longer name than fits is no database of xbps's.
+    let (mut name, mut len) = ([0; 32], 0);
+    sys::for_each_entry(arena, c"/var/db/xbps", &mut |entry, _| {
+        if len == 0
+            && entry.starts_with(b"pkgdb-")
+            && entry.ends_with(b".plist")
+            && let Some(room) = name.get_mut(..entry.len())
+        {
+            room.copy_from_slice(entry);
+            len = entry.len();
         }
     });
-    pkgdb.map_or(0, |path| sys::count_in_file(&path, b"<string>installed</string>", 7))
+    if len == 0 {
+        return 0;
+    }
+    let pkgdb = sys::path(arena, &[b"/var/db/xbps/", &name[..len]]);
+    pkgdb.map_or(0, |path| sys::count_in_file(arena, path, b"<string>installed</string>", 7))
 }
 
 const SHELLS: &[&[u8]] = &[
@@ -214,21 +207,17 @@ const SHELLS: &[&[u8]] = &[
 /// Processes that sit between a shell and its terminal without being either.
 const PASSTHROUGH: &[&[u8]] = &[b"sudo", b"doas", b"su", b"run0", b"login", b"script", b"env", b"nohup"];
 
-/// Room for the start of a `stat` line, up to the parent's pid: the fields before it
-/// are a pid and a name of at most 64 bytes.
-type ProcBuf = [MaybeUninit<u8>; 128];
-
-struct Proc<'a> {
-    name: &'a [u8],
+struct Proc {
+    name: &'static [u8],
     ppid: u32,
 }
 
-fn proc_info(pid: u32, buf: &mut ProcBuf) -> Option<Proc<'_>> {
-    // The main thread's stat carries the same name and parent, without the kernel summing
-    // CPU times over every thread first (terminals are usually multi-threaded).
+fn proc_info(arena: &mut Arena, pid: u32) -> Option<Proc> {
     let pid = Decimal::new(pid.into());
-    let path = sys::path(&[b"/proc/", pid.as_bytes(), b"/task/", pid.as_bytes(), b"/stat"])?;
-    let stat = sys::read_prefix(&path, buf)?;
+    let path = sys::path(arena, &[b"/proc/", pid.as_bytes(), b"/stat"])?;
+    // Enough for the fields up to the parent's pid: the ones before it are a pid and a
+    // name of at most 64 bytes.
+    let stat: &[u8] = sys::read_start(arena, path, 128)?;
     // `comm` is parenthesised and may itself contain spaces or parens.
     let open = sys::find_byte(stat, b'(')?;
     let close = stat.iter().rposition(|&b| b == b')')?;
@@ -238,11 +227,23 @@ fn proc_info(pid: u32, buf: &mut ProcBuf) -> Option<Proc<'_>> {
     Some(Proc { name: normalise_comm(stat.get(open + 1..close)?), ppid: num::parse(ppid)?.try_into().ok()? })
 }
 
-fn proc_name(pid: u32, buf: &mut ProcBuf) -> Option<&[u8]> {
+fn proc_name(arena: &mut Arena, pid: u32) -> Option<&'static [u8]> {
     let pid = Decimal::new(pid.into());
-    let comm = sys::read_prefix(&sys::path(&[b"/proc/", pid.as_bytes(), b"/comm"])?, buf)?;
+    let path = sys::path(arena, &[b"/proc/", pid.as_bytes(), b"/comm"])?;
+    let comm: &[u8] = sys::read_start(arena, path, 128)?;
     Some(normalise_comm(comm.strip_suffix(b"\n").unwrap_or(comm)))
 }
+
+/// Starts of names that go by another: the kernel keeps 15 bytes of a name, so the longer
+/// ones arrive cut short.
+const ALIASES: [(&[u8], &[u8]); 6] = [
+    (b"gnome-terminal-", b"gnome-terminal"), // -server
+    (b"wezterm-", b"wezterm"),               // -gui, -mux-server
+    (b"footclient", b"foot"),
+    (b"ptyxis-agent", b"ptyxis"),
+    (b"urxvtd", b"urxvt"),
+    (b"sshd", b"ssh"), // and sshd-session
+];
 
 fn normalise_comm(comm: &[u8]) -> &[u8] {
     let mut name = comm;
@@ -251,22 +252,13 @@ fn normalise_comm(comm: &[u8]) -> &[u8] {
     }
     let name = name.strip_suffix(b"-wrapped").unwrap_or(name);
     let name = name.split(|&b| b == b':').next().unwrap_or(name); // "tmux: server"
-    // The kernel keeps 15 bytes of a name, so some of these arrive cut short.
-    match name {
-        b"gnome-terminal-" | b"gnome-terminal-server" => b"gnome-terminal",
-        b"wezterm-gui" | b"wezterm-mux-ser" | b"wezterm-mux-server" => b"wezterm",
-        b"footclient" => b"foot",
-        b"ptyxis-agent" => b"ptyxis",
-        b"urxvtd" => b"urxvt",
-        n if n.starts_with(b"sshd") => b"ssh",
-        n => n,
-    }
+    ALIASES.iter().find(|(start, _)| name.starts_with(start)).map_or(name, |&(_, known_as)| known_as)
 }
 
 /// Walks up the process tree: the first shell ancestor is the shell, and the first
 /// real process above it is the terminal. Anything below the shell (e.g. `cargo run`)
 /// is ignored.
-fn shell_and_terminal() -> (Option<&'static [u8]>, Option<&'static [u8]>) {
+fn shell_and_terminal(arena: &mut Arena) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
     let is_init = |name: &[u8]| matches!(name, b"systemd" | b"init");
     let mut shell = None;
     let mut terminal = None;
@@ -276,24 +268,23 @@ fn shell_and_terminal() -> (Option<&'static [u8]>, Option<&'static [u8]>) {
         if pid <= 1 {
             break;
         }
-        let mut buf = [MaybeUninit::uninit(); _];
         // Above the shell the walk usually ends at the next process, which needs only its
         // name: `comm` is cheaper for the kernel to produce than `stat`.
         if shell.is_some() {
-            let Some(name) = proc_name(pid, &mut buf) else { break };
+            let Some(name) = proc_name(arena, pid) else { break };
             if !SHELLS.contains(&name) && !PASSTHROUGH.contains(&name) {
                 if !is_init(name) {
-                    terminal = Some(keep(name));
+                    terminal = Some(name);
                 }
                 break;
             }
         }
-        let Some(proc) = proc_info(pid, &mut buf) else { break };
+        let Some(proc) = proc_info(arena, pid) else { break };
         if SHELLS.contains(&proc.name) {
-            shell.get_or_insert_with(|| keep(proc.name));
+            shell.get_or_insert(proc.name);
         } else if shell.is_some() && !PASSTHROUGH.contains(&proc.name) {
             if !is_init(proc.name) {
-                terminal = Some(keep(proc.name));
+                terminal = Some(proc.name);
             }
             break;
         }
@@ -340,53 +331,51 @@ fn desktop() -> Option<Desktop> {
     Some(Desktop { name, session })
 }
 
-fn cpu() -> Option<Cpu> {
-    let mut name = cpu_brand().or_else(cpu_model_from_proc)?;
-    clean_cpu_name(&mut name);
-    Some(Cpu { name: name.leak(), threads: online_cpus() })
+fn cpu(arena: &mut Arena) -> Option<Cpu> {
+    let name = cpu_brand(arena).or_else(|| cpu_model_from_proc(arena))?;
+    Some(Cpu { name: clean_cpu_name(name), threads: online_cpus(arena) })
 }
 
 /// The brand string straight from the processor: no syscalls at all.
 #[cfg(target_arch = "x86_64")]
-fn cpu_brand() -> Option<Vec<u8>> {
+fn cpu_brand(arena: &mut Arena) -> Option<&'static mut [u8]> {
     use core::arch::x86_64::__cpuid;
 
     if __cpuid(0x8000_0000).eax < 0x8000_0004 {
         return None;
     }
-    let mut brand = Vec::with_capacity(48);
-    for leaf in 0x8000_0002..=0x8000_0004 {
+    let brand = arena.take(48)?;
+    for (leaf, text) in (0x8000_0002..).zip(brand.as_chunks_mut::<16>().0) {
         let r = __cpuid(leaf);
-        for reg in [r.eax, r.ebx, r.ecx, r.edx] {
-            brand.extend_from_slice(&reg.to_le_bytes());
+        for (reg, text) in [r.eax, r.ebx, r.ecx, r.edx].iter().zip(text.as_chunks_mut().0) {
+            *text = reg.to_le_bytes();
         }
     }
     // The string is padded with NULs, and some start with spaces.
-    brand.truncate(sys::find_byte(&brand, 0).unwrap_or(brand.len()));
+    let len = sys::find_byte(brand, 0).unwrap_or(brand.len());
+    let brand = &mut brand[..len];
     (!brand.trim_ascii().is_empty()).then_some(brand)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_brand() -> Option<Vec<u8>> {
+fn cpu_brand(_: &mut Arena) -> Option<&'static mut [u8]> {
     None
 }
 
-fn cpu_model_from_proc() -> Option<Vec<u8>> {
+fn cpu_model_from_proc(arena: &mut Arena) -> Option<&'static mut [u8]> {
     // The model sits in the first processor's block, so one read is enough and spares
     // the kernel from formatting every core.
-    let mut text = Vec::with_capacity(4096);
-    sys::Fd::open(c"/proc/cpuinfo")?.read_into(&mut text)?;
-    text.split(|&b| b == b'\n').find_map(|line| {
+    let text = sys::read_start(arena, c"/proc/cpuinfo", 4096)?;
+    text.split_mut(|&b| b == b'\n').find_map(|line| {
         let colon = sys::find_byte(line, b':')?;
         matches!(line[..colon].trim_ascii(), b"model name" | b"Hardware" | b"Model")
-            .then(|| line[colon + 1..].trim_ascii().to_vec())
+            .then(|| &mut line[colon + 1..])
     })
 }
 
 /// Counts CPUs from a kernel range list such as `0-7,16-23`.
-fn online_cpus() -> Option<usize> {
-    let mut buf = [MaybeUninit::uninit(); 256];
-    let list = sys::read_prefix(c"/sys/devices/system/cpu/online", &mut buf)?;
+fn online_cpus(arena: &mut Arena) -> Option<usize> {
+    let list: &[u8] = sys::read_start(arena, c"/sys/devices/system/cpu/online", 256)?;
     // The list ends with a newline, unless the buffer cut it short.
     count_cpus(list.strip_suffix(b"\n")?)
 }
@@ -402,21 +391,20 @@ fn count_cpus(list: &[u8]) -> Option<usize> {
     })
 }
 
-/// Strips a brand string down to the model, in place.
-fn clean_cpu_name(name: &mut Vec<u8>) {
+/// Strips a brand string down to the model, in place, and returns what is left.
+fn clean_cpu_name(name: &mut [u8]) -> &[u8] {
+    let mut end = name.len();
     for noise in [&b"(R)"[..], b"(r)", b"(TM)", b"(tm)", b" CPU", b" Processor"] {
-        remove_all(name, noise);
+        end = remove_all(&mut name[..end], noise);
     }
     // Drop marketing tails: "@ 3.60GHz", "with Radeon Graphics".
     for tail in [&b" @"[..], b" with "] {
-        if let Some(i) = find(name, tail) {
-            name.truncate(i);
-        }
+        end = find(&name[..end], tail).unwrap_or(end);
     }
     // Close the words up to one space apart, leaving out the core count ("16-Core").
     let (mut len, mut at) = (0, 0);
-    while at < name.len() {
-        let word = name[at..].iter().position(u8::is_ascii_whitespace).unwrap_or(name.len() - at);
+    while at < end {
+        let word = name[at..end].iter().position(u8::is_ascii_whitespace).unwrap_or(end - at);
         if word > 0 && !name[at..at + word].ends_with(b"-Core") {
             if len > 0 {
                 name[len] = b' ';
@@ -427,7 +415,7 @@ fn clean_cpu_name(name: &mut Vec<u8>) {
         }
         at += word + 1;
     }
-    name.truncate(len);
+    &name[..len]
 }
 
 /// Where `needle` first occurs in `haystack`. Looking for its first byte skips the set-up
@@ -443,20 +431,21 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Removes every `needle` from `s`, in place and in one pass, as `str::replace` would.
-fn remove_all(s: &mut Vec<u8>, needle: &[u8]) {
-    let mut from = 0;
-    while let Some(i) = find(&s[from..], needle) {
+/// Removes every `needle` from `s`, in place and in one pass, as `str::replace` would, and
+/// returns the length of what is left.
+fn remove_all(s: &mut [u8], needle: &[u8]) -> usize {
+    let (mut from, mut len) = (0, s.len());
+    while let Some(i) = find(&s[from..len], needle) {
         from += i;
-        s.copy_within(from + needle.len().., from);
-        s.truncate(s.len() - needle.len());
+        s.copy_within(from + needle.len()..len, from);
+        len -= needle.len();
     }
+    len
 }
 
-fn memory() -> Option<Memory> {
+fn memory(arena: &mut Arena) -> Option<Memory> {
     // Both fields are in the first three lines, and the lines are 28 bytes long.
-    let mut buf = [MaybeUninit::uninit(); 256];
-    parse_meminfo(sys::read_prefix(c"/proc/meminfo", &mut buf)?)
+    parse_meminfo(sys::read_start(arena, c"/proc/meminfo", 256)?)
 }
 
 /// Reads the totals from the start of `/proc/meminfo`. Only whole lines count: the
@@ -487,10 +476,12 @@ fn parse_meminfo(info: &[u8]) -> Option<Memory> {
 mod tests {
     use super::*;
 
+    fn arena() -> Arena {
+        Arena::new(vec![0; 64 * 1024].leak())
+    }
+
     fn cleaned(raw: &str) -> String {
-        let mut name = raw.as_bytes().to_vec();
-        clean_cpu_name(&mut name);
-        String::from_utf8(name).unwrap()
+        String::from_utf8(clean_cpu_name(&mut raw.as_bytes().to_vec()).to_vec()).unwrap()
     }
 
     #[test]
@@ -562,13 +553,11 @@ mod tests {
 
     #[test]
     fn this_process_has_a_name_and_a_parent() {
-        let mut buf = [MaybeUninit::uninit(); _];
-        let me = proc_info(std::process::id(), &mut buf).unwrap();
+        let me = proc_info(&mut arena(), std::process::id()).unwrap();
         assert_eq!(me.ppid, std::os::unix::process::parent_id());
         let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
         assert_eq!(me.name, normalise_comm(comm.trim_end().as_bytes()));
-        let mut buf = [MaybeUninit::uninit(); _];
-        assert_eq!(proc_name(std::process::id(), &mut buf), Some(me.name));
+        assert_eq!(proc_name(&mut arena(), std::process::id()), Some(me.name));
     }
 
     #[test]
@@ -595,21 +584,21 @@ mod tests {
         // A number that the read cut short is not a number to trust.
         assert!(parse_meminfo(&info[..info.len() - 20]).is_none());
         assert!(parse_meminfo(b"MemTotal:       32775192 kB\n").is_none());
-        let live = memory().unwrap();
+        let live = memory(&mut arena()).unwrap();
         assert!(live.total_kib > 0 && live.used_kib <= live.total_kib);
     }
 
     #[test]
     fn count_dirs_counts_subdirectories_only() {
         let dir = std::env::temp_dir().join(format!("macho-dirs-{}", std::process::id()));
-        let c = |p: std::path::PathBuf| alloc::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        let c = |p: std::path::PathBuf| std::ffi::CString::new(p.to_str().unwrap()).unwrap();
         for sub in ["a", "b", "c"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("file"), "").unwrap();
-        assert_eq!(count_dirs(&c(dir.clone())), 3);
-        assert_eq!(count_dirs(&c(dir.join("file"))), 0);
-        assert_eq!(count_dirs(c"/nonexistent/macho"), 0);
+        assert_eq!(count_dirs(&mut arena(), &c(dir.clone())), 3);
+        assert_eq!(count_dirs(&mut arena(), &c(dir.join("file"))), 0);
+        assert_eq!(count_dirs(&mut arena(), c"/nonexistent/macho"), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

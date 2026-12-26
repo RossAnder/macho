@@ -1,11 +1,11 @@
 //! Linux system calls, made directly: macho links no libc. Wrappers return `None` (or
 //! zero) on any error, because every probe that uses them fails soft anyway.
 
-use alloc::ffi::CString;
-use alloc::vec::Vec;
 use core::arch::asm;
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
+
+use crate::arena::Arena;
 
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -88,16 +88,17 @@ fn ok(ret: isize) -> Option<usize> {
 
 const AT_FDCWD: isize = -100;
 
-/// Joins `parts` into a NUL-terminated path, or `None` if one of them contains a NUL.
-pub fn path(parts: &[&[u8]]) -> Option<CString> {
-    let mut buf = Vec::with_capacity(parts.iter().map(|p| p.len()).sum::<usize>() + 1);
-    parts.iter().for_each(|p| buf.extend_from_slice(p));
-    if find_byte(&buf, 0).is_some() {
-        return None;
+/// Joins `parts` into a path, or `None` if one of them contains a NUL.
+pub fn path(arena: &mut Arena, parts: &[&[u8]]) -> Option<&'static CStr> {
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let path = arena.take(len + 1)?;
+    let mut at = 0;
+    for part in parts {
+        path[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
     }
-    buf.push(0);
-    // SAFETY: the only NUL is the one just pushed.
-    Some(unsafe { CString::from_vec_with_nul_unchecked(buf) })
+    path[len] = 0;
+    CStr::from_bytes_with_nul(path).ok()
 }
 
 const LOW_BITS: u64 = 0x0101_0101_0101_0101;
@@ -144,26 +145,38 @@ const PAIR_SCAN: PairScan = pairs_sse2;
 #[cfg(not(target_arch = "x86_64"))]
 const PAIR_SCAN: PairScan = pairs_swar;
 
-/// Sixteen positions a step, with the SSE2 every x86-64 processor has.
+/// Sixty-four positions a step, with the SSE2 every x86-64 processor has.
 #[cfg(target_arch = "x86_64")]
 fn pairs_sse2(hay: &[u8], mut at: usize, a: u8, b: u8, found: &mut dyn FnMut(usize)) -> usize {
     use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
-    while at + 17 <= hay.len() {
-        // SAFETY: every x86-64 processor has SSE2, and both 16-byte loads end at or
-        // before `at + 17`, inside `hay`.
+    // SAFETY: every x86-64 processor has SSE2.
+    let (a, b) = unsafe { (_mm_set1_epi8(a as i8), _mm_set1_epi8(b as i8)) };
+    while let Some(step) = hay.get(at..at + 65) {
+        // SAFETY: as above, and the last of the 16-byte loads starts at 49, so all of them
+        // lie inside `step`.
         let mut mask = unsafe {
-            let p = hay.as_ptr().add(at);
-            let first = _mm_cmpeq_epi8(_mm_loadu_si128(p.cast::<__m128i>()), _mm_set1_epi8(a as i8));
-            let second = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(1).cast::<__m128i>()), _mm_set1_epi8(b as i8));
-            _mm_movemask_epi8(_mm_and_si128(first, second)) as u32
+            let pairs = |i| {
+                let p = step.as_ptr().add(i);
+                let (first, second) = (_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(1).cast()));
+                _mm_and_si128(_mm_cmpeq_epi8(first, a), _mm_cmpeq_epi8(second, b))
+            };
+            // Written out, because a loop over the four is not unrolled at `opt-level = "s"`.
+            let (p, q, r, s) = (pairs(0), pairs(16), pairs(32), pairs(48));
+            // The pair is rare, so nearly every step ends at this one test.
+            if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(p, q), _mm_or_si128(r, s))) == 0 {
+                0
+            } else {
+                let bits = |pairs| u64::from(_mm_movemask_epi8(pairs) as u32);
+                bits(p) | bits(q) << 16 | bits(r) << 32 | bits(s) << 48
+            }
         };
         while mask != 0 {
             found(at + mask.trailing_zeros() as usize);
             mask &= mask - 1;
         }
-        at += 16;
+        at += 64;
     }
     at
 }
@@ -217,20 +230,10 @@ impl Fd {
         ok(unsafe { syscall(nr::OPENAT, [AT_FDCWD as usize, path.as_ptr() as usize, 0, 0, 0, 0]) }).map(Self)
     }
 
-    /// One `read` into `buf`, which need not be initialised. Returns the part it filled.
-    pub fn read<'a>(&self, buf: &'a mut [MaybeUninit<u8>]) -> Option<&'a [u8]> {
+    /// One `read` into `buf`. Returns how many bytes it brought.
+    fn read(&self, buf: &mut [u8]) -> Option<usize> {
         // SAFETY: `buf` is valid for writes of its length.
-        let n = ok(unsafe { syscall(nr::READ, [self.0, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]) })?;
-        // SAFETY: the kernel initialised the first `n` bytes.
-        Some(unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) })
-    }
-
-    /// One `read` into `buf`'s spare capacity, which it extends. Returns the bytes read.
-    pub fn read_into(&self, buf: &mut Vec<u8>) -> Option<usize> {
-        let n = self.read(buf.spare_capacity_mut())?.len();
-        // SAFETY: the read initialised the first `n` spare bytes.
-        unsafe { buf.set_len(buf.len() + n) };
-        Some(n)
+        ok(unsafe { syscall(nr::READ, [self.0, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]) })
     }
 
     /// Maps the first `len` bytes of the file, read-only, until the process exits. They
@@ -248,52 +251,49 @@ impl Fd {
     }
 }
 
-/// Reads the start of a file into `buf`, in one `read`, and returns what it got.
-pub fn read_prefix<'a>(path: &CStr, buf: &'a mut [MaybeUninit<u8>]) -> Option<&'a [u8]> {
-    Fd::open(path)?.read(buf)
-}
-
-/// Reads a small file whole, in one `read`, into memory that is never freed. Proc and
-/// sys files report a size of 0 but deliver everything that fits; `None` if the file is
-/// bigger than the buffer, which is not zeroed first.
-pub fn read_small(path: &CStr) -> Option<&'static [u8]> {
-    const MAX: usize = 8192;
-    let mut buf = Vec::with_capacity(MAX);
-    Fd::open(path)?.read_into(&mut buf)?;
-    if buf.len() == MAX {
-        return None;
-    }
-    // The allocator takes back what the read did not use.
-    buf.shrink_to_fit();
-    Some(buf.leak())
+/// Reads the first `max` bytes of a file, in one `read`. Proc and sys files report a size
+/// of 0, but deliver everything that fits.
+pub fn read_start(arena: &mut Arena, path: &CStr, max: usize) -> Option<&'static mut [u8]> {
+    let len = Fd::open(path)?.read(arena.scratch(max))?;
+    arena.take(len)
 }
 
 const STREAM: usize = 16384;
 
-/// Calls `f` with each line of a file of any size, streamed through a fixed buffer, until
-/// `f` returns false. Lines longer than the buffer are skipped.
-pub fn for_each_line(path: &CStr, mut f: impl FnMut(&[u8]) -> bool) {
-    let Some(fd) = Fd::open(path) else { return };
-    let mut buf = Vec::with_capacity(STREAM);
-    let mut overlong = false;
+/// The first line that `matches` in a file of any size, which is read through a buffer of
+/// `STREAM` bytes. Lines longer than that are skipped.
+pub fn find_line(
+    arena: &mut Arena,
+    path: &CStr,
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> Option<&'static [u8]> {
+    let fd = Fd::open(path)?;
+    let buf = arena.take(STREAM)?;
+    let (mut len, mut overlong) = (0, false);
     loop {
-        if fd.read_into(&mut buf).is_none_or(|n| n == 0) {
-            if !buf.is_empty() && !overlong {
-                f(&buf);
-            }
-            return;
-        }
+        let read = fd.read(&mut buf[len..]).unwrap_or(0);
+        len += read;
         let mut start = 0;
-        while let Some(i) = find_byte(&buf[start..], b'\n') {
-            if !overlong && !f(&buf[start..start + i]) {
-                return;
+        while start < len {
+            let end = match find_byte(&buf[start..len], b'\n') {
+                Some(i) => start + i,
+                // The file's last line need not end with a newline.
+                None if read == 0 => len,
+                None => break,
+            };
+            if !overlong && matches(&buf[start..end]) {
+                return Some(&buf[start..end]);
             }
             overlong = false;
-            start += i + 1;
+            start = end + 1;
         }
-        buf.drain(..start);
-        if buf.len() == STREAM {
-            buf.clear();
+        if read == 0 {
+            return None;
+        }
+        buf.copy_within(start..len, 0);
+        len -= start;
+        if len == buf.len() {
+            len = 0;
             overlong = true;
         }
     }
@@ -307,7 +307,7 @@ pub fn for_each_line(path: &CStr, mut f: impl FnMut(&[u8]) -> bool) {
 /// `open`. A small file is then read once, and a bigger one is mapped, so that it is
 /// searched where it lies in the page cache instead of being copied out through
 /// hundreds of reads.
-pub fn count_in_file(path: &CStr, needle: &[u8], rare: usize) -> usize {
+pub fn count_in_file(arena: &mut Arena, path: &CStr, needle: &[u8], rare: usize) -> usize {
     let Some(size) = stat(path).map(|st| st.size) else { return 0 };
     let Some(fd) = Fd::open(path) else { return 0 };
     if size > STREAM
@@ -315,49 +315,46 @@ pub fn count_in_file(path: &CStr, needle: &[u8], rare: usize) -> usize {
     {
         return count_in(whole, needle, rare, PAIR_SCAN).0;
     }
-    count_streamed(&fd, needle, rare)
+    count_streamed(arena, &fd, needle, rare)
 }
 
 /// Counts through a fixed buffer: one `read` for a small file, which is all it takes
 /// to see its end, and as many as it takes for a file that would not map.
-fn count_streamed(fd: &Fd, needle: &[u8], rare: usize) -> usize {
-    let mut buf = Vec::with_capacity(STREAM);
-    let mut count = 0;
+fn count_streamed(arena: &mut Arena, fd: &Fd, needle: &[u8], rare: usize) -> usize {
+    let buf = arena.scratch(STREAM);
+    let (mut count, mut len) = (0, 0);
     loop {
-        // A regular file reads short only at its end.
-        let ended = fd.read_into(&mut buf).is_none_or(|n| n == 0) || buf.len() < STREAM;
-        let (found, end) = count_in(&buf, needle, rare, PAIR_SCAN);
+        let read = fd.read(&mut buf[len..]).unwrap_or(0);
+        len += read;
+        let (found, end) = count_in(&buf[..len], needle, rare, PAIR_SCAN);
         count += found;
-        if ended {
+        // A regular file reads short only at its end.
+        if read == 0 || len < buf.len() {
             return count;
         }
         // Carrying the last `needle.len() - 1` bytes finds matches across reads, and that
         // tail is too short to hold a match already counted.
-        buf.drain(..buf.len().saturating_sub(needle.len() - 1).max(end));
+        let tail = len.saturating_sub(needle.len() - 1).max(end);
+        buf.copy_within(tail..len, 0);
+        len -= tail;
     }
 }
 
 /// Calls `f` with the name and `d_type` of each entry in a directory.
-pub fn for_each_entry(path: &CStr, mut f: impl FnMut(&[u8], u8)) {
+pub fn for_each_entry(arena: &mut Arena, path: &CStr, f: &mut dyn FnMut(&[u8], u8)) {
     let Some(fd) = Fd::open(path) else { return };
-    // On the heap: this much stack would cost a fresh page even when the directory is never
-    // listed. u64s, so the records inside are 8-byte aligned.
-    let mut buf = Vec::<u64>::with_capacity(512);
-    let size = buf.capacity() * size_of::<u64>();
+    // Filling 8 KB at a time lists a large btrfs directory a tenth faster than 4 KB, and
+    // more gains nothing.
+    let buf = arena.scratch(8192);
     loop {
-        // SAFETY: `buf` is valid for writes of `size` bytes.
-        let ret = unsafe { syscall(nr::GETDENTS64, [fd.0, buf.as_mut_ptr() as usize, size, 0, 0, 0]) };
+        // SAFETY: `buf` is valid for writes of its length, which is all the kernel asks of it.
+        let ret = unsafe { syscall(nr::GETDENTS64, [fd.0, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]) };
         let Some(n) = ok(ret).filter(|&n| n > 0) else { return };
-        // SAFETY: the kernel initialised the first `n` bytes.
-        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
         // linux_dirent64: ino u64, off i64, reclen u16, type u8, then the NUL-terminated name.
-        let mut at = 0;
-        while at + 19 < n {
-            let reclen = usize::from(u16::from_ne_bytes([bytes[at + 16], bytes[at + 17]]));
-            let Some(record) = bytes.get(at..at + reclen).filter(|r| r.len() > 19) else { return };
-            let name = &record[19..];
-            f(&name[..find_byte(name, 0).unwrap_or(name.len())], record[18]);
-            at += reclen;
+        let mut entries = &buf[..n];
+        while let Some(&[a, b, kind, ref name @ ..]) = entries.get(16..) {
+            f(&name[..find_byte(name, 0).unwrap_or(name.len())], kind);
+            entries = entries.get(usize::from(u16::from_ne_bytes([a, b]))..).unwrap_or_default();
         }
     }
 }
@@ -394,30 +391,29 @@ pub fn stat(path: &CStr) -> Option<Stat> {
 }
 
 /// What `uname` reports: six NUL-terminated fields of 65 bytes.
-pub struct Uname([u8; 6 * 65]);
+pub struct Uname(&'static [u8]);
 
 impl Uname {
-    fn field(&self, i: usize) -> &[u8] {
+    fn field(&self, i: usize) -> &'static [u8] {
         let field = &self.0[i * 65..(i + 1) * 65];
         &field[..find_byte(field, 0).unwrap_or(field.len())]
     }
 
-    pub fn nodename(&self) -> &[u8] {
+    pub fn nodename(&self) -> &'static [u8] {
         self.field(1)
     }
 
     /// The kernel release.
-    pub fn release(&self) -> &[u8] {
+    pub fn release(&self) -> &'static [u8] {
         self.field(2)
     }
 }
 
-pub fn uname() -> Option<Uname> {
-    let mut buf = MaybeUninit::<Uname>::uninit();
+pub fn uname(arena: &mut Arena) -> Option<Uname> {
+    let buf = arena.take(6 * 65)?;
     // SAFETY: `buf` is a struct utsname's size.
     ok(unsafe { syscall(nr::UNAME, [buf.as_mut_ptr() as usize, 0, 0, 0, 0, 0]) })?;
-    // SAFETY: the kernel filled the whole struct.
-    Some(unsafe { buf.assume_init() })
+    Some(Uname(buf))
 }
 
 /// Seconds since boot, suspend included: the clock behind `/proc/uptime`.
@@ -437,15 +433,6 @@ pub fn getppid() -> u32 {
 pub fn getuid() -> u32 {
     // SAFETY: getuid takes no arguments and cannot fail.
     unsafe { syscall(nr::GETUID, [0; 6]) as u32 }
-}
-
-/// Fresh zeroed pages for the allocator, or null.
-pub fn mmap(len: usize) -> *mut u8 {
-    const PROT_READ_WRITE: usize = 3;
-    const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
-    // SAFETY: an anonymous mapping touches no existing memory.
-    let ret = unsafe { syscall(nr::MMAP, [0, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, usize::MAX, 0]) };
-    ok(ret).map_or(core::ptr::null_mut(), |addr| addr as *mut u8)
 }
 
 /// Writes all of `bytes`, giving up on the first error (such as a closed pipe).
@@ -521,27 +508,30 @@ pub fn var(key: &str) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::fs;
+
+    fn arena() -> Arena {
+        Arena::new(vec![0; 64 * 1024].leak())
+    }
 
     fn c(path: &std::path::Path) -> CString {
         CString::new(path.to_str().unwrap()).unwrap()
     }
 
     #[test]
-    fn small_reads_match_std_up_to_the_buffer() {
-        let dir = std::env::temp_dir().join(format!("macho-sys-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        for len in [0, 10, 8191, 8192] {
-            let path = dir.join(len.to_string());
+    fn reads_keep_the_start_of_a_file() {
+        let path = std::env::temp_dir().join(format!("macho-sys-{}", std::process::id()));
+        for len in [0, 10, 100, 101] {
             fs::write(&path, "x".repeat(len)).unwrap();
-            let mut buf = [MaybeUninit::uninit(); 100];
-            assert_eq!(read_prefix(&c(&path), &mut buf).unwrap(), "x".repeat(len.min(100)).as_bytes());
-            let whole = "x".repeat(len);
-            assert_eq!(read_small(&c(&path)), (len < 8192).then_some(whole.as_bytes()), "{len} bytes");
+            assert_eq!(
+                read_start(&mut arena(), &c(&path), 100).unwrap(),
+                "x".repeat(len.min(100)).as_bytes()
+            );
         }
-        fs::remove_dir_all(dir).unwrap();
-        assert!(read_small(c"/proc/meminfo").unwrap().starts_with(b"MemTotal:"));
-        assert_eq!(read_small(c"/nonexistent/macho"), None);
+        fs::remove_file(path).unwrap();
+        assert!(read_start(&mut arena(), c"/proc/meminfo", 256).unwrap().starts_with(b"MemTotal:"));
+        assert!(read_start(&mut arena(), c"/nonexistent/macho", 256).is_none());
     }
 
     #[test]
@@ -585,7 +575,7 @@ mod tests {
             seed
         };
         for round in 0..4000 {
-            let len = (next() % 90) as usize;
+            let len = (next() % 200) as usize;
             let hay: Vec<u8> = (0..len).map(|_| b"aab\n"[(next() % 4) as usize]).collect();
             let needle: &[u8] = [&b"ab"[..], b"aa", b"aba", b"\naab", b"aaaa", b"b\nab\na"][round % 6];
             for rare in 0..needle.len() - 1 {
@@ -608,36 +598,57 @@ mod tests {
             fs::write(&path, &text).unwrap();
             assert_eq!(text.len() > STREAM, packages > 3);
             let mut lines = 0;
-            for_each_line(p, |l| {
+            let none = find_line(&mut arena(), p, |l| {
                 lines += usize::from(l.starts_with(b"P:"));
-                true
+                false
             });
-            assert_eq!(lines, packages);
+            assert_eq!((none, lines), (None, packages));
+            let last = format!("P:pkg{}", packages - 1);
+            assert_eq!(find_line(&mut arena(), p, |l| l == last.as_bytes()), Some(last.as_bytes()));
             for (needle, rare, expected) in [
                 (&b"<string>installed</string>"[..], 7, packages),
                 (b"\nP:", 0, packages - 1),
                 (b"V:1.2\n", 3, 1),
                 (b"nowhere", 0, 0),
             ] {
-                assert_eq!(count_in_file(p, needle, rare), expected, "{needle:?} in {packages}");
+                assert_eq!(
+                    count_in_file(&mut arena(), p, needle, rare),
+                    expected,
+                    "{needle:?} in {packages}"
+                );
                 let fd = Fd::open(p).unwrap();
-                assert_eq!(count_streamed(&fd, needle, rare), expected, "{needle:?} streamed");
+                assert_eq!(count_streamed(&mut arena(), &fd, needle, rare), expected, "{needle:?} streamed");
             }
         }
         fs::remove_file(path).unwrap();
-        assert_eq!(count_in_file(c"/nonexistent/macho", b"ab", 0), 0);
+        assert_eq!(count_in_file(&mut arena(), c"/nonexistent/macho", b"ab", 0), 0);
+    }
+
+    #[test]
+    fn lines_too_long_for_the_buffer_are_skipped() {
+        let path = std::env::temp_dir().join(format!("macho-lines-{}", std::process::id()));
+        fs::write(&path, ["short", &"x".repeat(3 * STREAM), "", "last"].join("\n")).unwrap();
+        let mut seen = Vec::new();
+        find_line(&mut arena(), &c(&path), |line| {
+            seen.push(line.to_vec());
+            false
+        });
+        fs::remove_file(path).unwrap();
+        assert_eq!(seen, [&b"short"[..], b"", b"last"]);
     }
 
     #[test]
     fn paths_join_and_refuse_nul() {
-        assert_eq!(path(&[b"/proc/", b"42", b"/stat"]).unwrap().as_bytes(), b"/proc/42/stat");
-        assert_eq!(path(&[b"a\0b"]), None);
+        let mut arena = arena();
+        assert_eq!(path(&mut arena, &[b"/proc/", b"42", b"/stat"]), Some(c"/proc/42/stat"));
+        assert_eq!(path(&mut arena, &[b"a\0b"]), None);
+        assert_eq!(path(&mut arena, &[&[b'x'; 64 * 1024]]), None);
     }
 
     #[test]
     fn directories_list_and_stat() {
         let mut names = Vec::new();
-        for_each_entry(c"/proc/self", |name, kind| {
+        for_each_entry(&mut arena(), c"/proc/self", &mut |name, kind| {
             names.push((String::from_utf8_lossy(name).into_owned(), kind))
         });
         assert!(names.iter().any(|(n, k)| n == "task" && *k == DT_DIR));
@@ -651,7 +662,7 @@ mod tests {
 
     #[test]
     fn uname_and_uptime_match_proc() {
-        let uts = uname().unwrap();
+        let uts = uname(&mut arena()).unwrap();
         let proc = |p| fs::read_to_string(p).unwrap().trim().to_owned();
         assert_eq!(uts.nodename(), proc("/proc/sys/kernel/hostname").as_bytes());
         assert_eq!(uts.release(), proc("/proc/sys/kernel/osrelease").as_bytes());

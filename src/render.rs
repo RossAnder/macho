@@ -1,11 +1,9 @@
 //! Lays the logo and the info column side by side.
 
-use alloc::vec::Vec;
-
 use crate::info::{ARCH, Cpu, Desktop, Memory, System};
-use crate::logo::{GAP, Logo};
+use crate::logo::{GAP, LOGOS, Logo, MARGIN};
 use crate::num::Decimal;
-use crate::sys;
+use crate::output::Output;
 use crate::term::fg_code;
 
 const RESET: &str = "\x1b[0m";
@@ -13,7 +11,7 @@ const DIM: &str = "\x1b[2m";
 const GREY: &str = "\x1b[90m";
 
 /// The line under the user and host, as long as it can usefully get.
-const RULE: &str = "────────────────────────────────────────────────────────────────";
+const RULE: &[u8] = "────────────────────────────────────────────────────────────────".as_bytes();
 
 /// A row of swatches for eight palette colours.
 macro_rules! swatches {
@@ -25,19 +23,29 @@ macro_rules! swatches {
 /// The normal colours above their bright counterparts.
 const PALETTE: [&str; 2] = [swatches!(30 31 32 33 34 35 36 37), swatches!(90 91 92 93 94 95 96 97)];
 
-/// Every logo as `build.rs` drew it: its name, its rows in colour and plain, and a blank
-/// row as wide. A row starts with a newline and the margin, and ends with the gap.
-static PRERENDERED: &[(&str, &[&str], &[&str], &str)] = include!(concat!(env!("OUT_DIR"), "/art.rs"));
-
-fn prerendered(logo: &Logo, color: bool) -> (&'static [&'static str], &'static str) {
-    let (_, colored, plain, blank) =
-        PRERENDERED.iter().find(|&&(name, ..)| name == logo.name).expect("build.rs draws every logo");
-    (if color { colored } else { plain }, blank)
+/// Every logo as `build.rs` drew it.
+struct Drawn {
+    /// Text that recurs in the logos: up to 15 bytes, and how many in the last.
+    pieces: &'static [[u8; 16]],
+    /// In the order of `LOGOS`.
+    logos: &'static [DrawnLogo],
 }
 
-/// Writes the fetch to `fd`, in one `write`.
-pub fn print(fd: usize, sys: &System, logo: &Logo, color: bool) {
-    sys::write_all(fd, &compose(sys, logo, color));
+struct DrawnLogo {
+    /// In cells, without the margin.
+    width: u8,
+    height: u8,
+    /// Each row, from its newline and margin on, as indices into `pieces`, and then an
+    /// index past their end.
+    color: &'static [u8],
+    plain: &'static [u8],
+}
+
+static DRAWN: Drawn = include!(concat!(env!("OUT_DIR"), "/art.rs"));
+
+fn drawn(logo: &Logo) -> &'static DrawnLogo {
+    let at = LOGOS.iter().position(|l| core::ptr::eq(l, logo));
+    at.and_then(|at| DRAWN.logos.get(at)).expect("build.rs draws every logo")
 }
 
 /// A line of the info column.
@@ -62,9 +70,10 @@ enum Value<'a> {
     Memory(&'a Memory),
 }
 
-/// The whole fetch: the art and the info column side by side, each centred on the other.
-fn compose(sys: &System, logo: &Logo, color: bool) -> Vec<u8> {
-    let (art, blank) = prerendered(logo, color);
+/// Pushes the whole fetch: the art and the info column side by side, each centred on the
+/// other.
+pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool) {
+    let art = drawn(logo);
 
     let fields = [
         ("os       ", sys.os.map(Value::Os)),
@@ -93,51 +102,54 @@ fn compose(sys: &System, logo: &Logo, color: bool) -> Vec<u8> {
     }
     let lines = &lines[..count];
 
-    let height = art.len().max(lines.len());
-    let art_top = (height - art.len()) / 2;
+    let art_height = usize::from(art.height);
+    let height = art_height.max(lines.len());
+    let art_top = (height - art_height) / 2;
     let info_top = (height - lines.len()) / 2;
 
-    let mut out = Out::new(color, fg_code(logo.accent()));
+    let mut out = Out::new(to, color, fg_code(logo.accent()));
+    let mut codes = if color { art.color } else { art.plain }.iter();
     for row in 0..height {
-        let art = row.checked_sub(art_top).and_then(|i| art.get(i)).copied().unwrap_or(blank);
+        if (art_top..art_top + art_height).contains(&row) {
+            out.art_row(&mut codes);
+        } else {
+            out.push("\n");
+            (0..MARGIN.len() + usize::from(art.width)).for_each(|_| out.push(" "));
+        }
         match row.checked_sub(info_top).and_then(|i| lines.get(i)) {
-            // Nothing follows the art, so neither does the gap.
-            Some(Line::Blank) | None => out.push(&art[..art.len() - GAP.len()]),
+            Some(Line::Blank) | None => {}
             Some(&line) => {
-                out.push(art);
+                out.push(GAP);
                 write_line(&mut out, line, sys);
             }
         }
     }
     out.push("\n\n");
-    out.buf
 }
 
-/// The text of a fetch as it is put together. Styling is left out of a plain one, so
-/// callers never branch on colour.
-struct Out {
-    buf: Vec<u8>,
+/// An output, and the styling for it. Styling is left out of a plain fetch, so callers
+/// never branch on colour.
+struct Out<'a, 'b> {
+    to: &'a mut Output<'b>,
     color: bool,
     /// The escape sequence for the logo's accent colour, such as `\x1b[34m`.
     accent: [u8; 5],
 }
 
-impl Out {
-    fn new(color: bool, accent: u8) -> Self {
-        Self {
-            buf: Vec::with_capacity(4096),
-            color,
-            accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'],
-        }
+impl<'a, 'b> Out<'a, 'b> {
+    fn new(to: &'a mut Output<'b>, color: bool, accent: u8) -> Self {
+        Self { to, color, accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'] }
     }
 
     fn push(&mut self, text: impl AsRef<[u8]>) {
-        self.push_bytes(text.as_ref());
+        self.to.push(text.as_ref());
     }
 
-    /// One copy of the code for every kind of text `push` takes.
-    fn push_bytes(&mut self, text: &[u8]) {
-        self.buf.extend_from_slice(text);
+    /// The next row of a logo, whose codes it takes from `codes`.
+    fn art_row(&mut self, codes: &mut core::slice::Iter<u8>) {
+        while let Some(piece) = codes.next().and_then(|&code| DRAWN.pieces.get(usize::from(code))) {
+            self.to.push_piece(piece);
+        }
     }
 
     fn num(&mut self, n: u64) {
@@ -291,12 +303,20 @@ fn write_memory(out: &mut Out, mem: &Memory) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logo::MARGIN;
 
     fn rendered(f: impl FnOnce(&mut Out)) -> String {
-        let mut out = Out::new(false, 34);
-        f(&mut out);
-        String::from_utf8(out.buf).unwrap()
+        pushed(|to| f(&mut Out::new(to, false, 34)))
+    }
+
+    fn composed(sys: &System, logo: &Logo, color: bool) -> String {
+        pushed(|to| compose(to, sys, logo, color))
+    }
+
+    fn pushed(f: impl FnOnce(&mut Output)) -> String {
+        let mut buf = vec![0; 64 * 1024];
+        let mut to = Output::new(1, &mut buf);
+        f(&mut to);
+        String::from_utf8(to.text().to_vec()).unwrap()
     }
 
     fn system() -> System {
@@ -329,18 +349,37 @@ mod tests {
         shown + rest
     }
 
+    /// A drawn logo's rows as text, each without its newline.
+    fn drawn_rows(logo: &Logo, color: bool) -> Vec<String> {
+        let art = drawn(logo);
+        let mut codes = if color { art.color } else { art.plain }.iter();
+        let rows = (0..art.height)
+            .map(|_| rendered(|out| out.art_row(&mut codes)).strip_prefix('\n').unwrap().to_owned())
+            .collect();
+        assert_eq!(codes.len(), 0, "{} has rows left over", logo.name);
+        rows
+    }
+
     #[test]
-    fn prerendered_logos_match_the_renderer() {
-        for logo in crate::logo::LOGOS {
+    fn drawn_logos_match_the_renderer() {
+        for logo in LOGOS {
             for color in [true, false] {
-                let ((rows, blank), live) = (prerendered(logo, color), logo.render(color));
-                assert_eq!(blank, ["\n", MARGIN, &" ".repeat(live.width), GAP].concat(), "{}", logo.name);
+                let (rows, live) = (drawn_rows(logo, color), logo.render(color));
+                assert_eq!(usize::from(drawn(logo).width), live.width, "{}", logo.name);
                 assert_eq!(rows.len(), live.lines.len(), "{}", logo.name);
-                for (i, &row) in rows.iter().enumerate() {
+                for (i, row) in rows.iter().enumerate() {
                     let line = live.lines.line(i).unwrap();
-                    assert_eq!(row, ["\n", MARGIN, line, GAP].concat(), "{} line {i}", logo.name);
+                    assert_eq!(*row, [MARGIN, line].concat(), "{} line {i}", logo.name);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pieces_hold_the_text_they_claim() {
+        for piece in DRAWN.pieces {
+            let text = &piece[..usize::from(piece[15])];
+            assert!(!text.is_empty() && str::from_utf8(text).is_ok(), "{piece:?}");
         }
     }
 
@@ -362,10 +401,11 @@ mod tests {
         .map(|line| line.to_string());
         let swatches = ["".to_owned(), "███ ".repeat(8), "███ ".repeat(8)];
 
-        for logo in crate::logo::LOGOS {
+        for logo in LOGOS {
             for color in [false, true] {
-                let (art, blank) = prerendered(logo, color);
-                let text = String::from_utf8(compose(&system(), logo, color)).unwrap();
+                let art = drawn_rows(logo, color);
+                let blank = " ".repeat(MARGIN.len() + usize::from(drawn(logo).width));
+                let text = composed(&system(), logo, color);
                 let rows: Vec<&str> =
                     text.strip_prefix('\n').unwrap().strip_suffix("\n\n").unwrap().split('\n').collect();
                 let expected: Vec<&String> = info.iter().chain(swatches.iter().filter(|_| color)).collect();
@@ -377,12 +417,12 @@ mod tests {
                 let info_top = (rows.len() - expected.len()) / 2;
                 for (i, row) in rows.iter().enumerate() {
                     let drawn = i.checked_sub(art_top).and_then(|i| art.get(i)).unwrap_or(&blank);
-                    let drawn = visible(drawn.strip_prefix('\n').unwrap());
+                    let drawn = visible(drawn);
                     let line =
                         i.checked_sub(info_top).and_then(|i| expected.get(i)).filter(|l| !l.is_empty());
                     let shown = match line {
-                        Some(line) => drawn + line,
-                        None => drawn.strip_suffix(GAP).unwrap().to_owned(),
+                        Some(line) => drawn + GAP + line,
+                        None => drawn,
                     };
                     assert_eq!(visible(row), shown, "{} row {i}", logo.name);
                 }
@@ -405,8 +445,8 @@ mod tests {
             ..system()
         };
         let logo = crate::logo::by_name(b"egg").unwrap();
-        let width = prerendered(logo, false).1.len() - "\n".len();
-        let text = String::from_utf8(compose(&bare, logo, false)).unwrap();
+        let width = MARGIN.len() + usize::from(drawn(logo).width) + GAP.len();
+        let text = composed(&bare, logo, false);
         let beside: Vec<String> = text.lines().map(|row| row.chars().skip(width).collect()).collect();
         let shown: Vec<&str> =
             beside.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
@@ -416,7 +456,7 @@ mod tests {
     #[test]
     fn long_names_get_a_rule_as_long() {
         let sys = System { user: &[b'u'; 70], host: &[b'h'; 70], ..system() };
-        let text = String::from_utf8(compose(&sys, crate::logo::by_name(b"egg").unwrap(), false)).unwrap();
+        let text = composed(&sys, crate::logo::by_name(b"egg").unwrap(), false);
         assert_eq!(text.matches('─').count(), 141);
     }
 
@@ -441,11 +481,12 @@ mod tests {
 
     #[test]
     fn colour_wraps_text_without_changing_it() {
-        let mut out = Out::new(true, 34);
-        write_line(&mut out, Line::Title, &system());
-        out.push("|");
-        out.key("os       ");
-        let text = String::from_utf8(out.buf).unwrap();
+        let text = pushed(|to| {
+            let mut out = Out::new(to, true, 34);
+            write_line(&mut out, Line::Title, &system());
+            out.push("|");
+            out.key("os       ");
+        });
         assert_eq!(
             text,
             "\x1b[1;34mross\x1b[0m\x1b[2m@\x1b[0m\x1b[1;34mspïke\x1b[0m|\x1b[34mos      \x1b[0m "

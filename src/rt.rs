@@ -3,9 +3,12 @@
 //! `-nostartfiles -nostdlib`, so nothing else runs before `entry`.
 
 use core::ffi::{c_char, c_void};
-use core::fmt::{self, Write};
 
+use macho::arena::Arena;
 use macho::sys;
+
+/// What the arena hands out: a fetch uses less than a tenth of it, and untouched pages cost nothing.
+static mut MEMORY: [u8; 64 * 1024] = [0; _];
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
@@ -33,30 +36,39 @@ unsafe extern "C" fn entry(stack: *const usize) -> ! {
     unsafe { sys::init_env(argv.add(argc + 1)) };
     // SAFETY: argv holds argc NUL-terminated strings that live as long as the process.
     let args = (1..argc).map(|i| unsafe { core::ffi::CStr::from_ptr((*argv.add(i)).cast()) }.to_bytes());
-    sys::exit(macho::run(args))
+    let memory = &raw mut MEMORY;
+    // SAFETY: `entry` runs once, and nothing else names MEMORY.
+    let mut arena = Arena::new(unsafe { &mut *memory });
+    sys::exit(macho::run(args, &mut arena))
 }
 
+/// Says what went wrong in a debug build only: formatting it takes 13 KB of code and
+/// Unicode tables (x86-64, 2026-12-26, `cargo build --release` with and without).
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    struct Stderr;
-    impl Write for Stderr {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            sys::write_all(2, s.as_bytes());
-            Ok(())
+    #[cfg(debug_assertions)]
+    {
+        use core::fmt::Write;
+
+        struct Stderr;
+        impl Write for Stderr {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                sys::write_all(2, s.as_bytes());
+                Ok(())
+            }
         }
+        let _ = writeln!(Stderr, "macho: {info}");
     }
-    let _ = writeln!(Stderr, "macho: {}", info.message());
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = info;
+        sys::write_all(2, b"macho: internal error\n");
+    }
     sys::exit(101)
 }
 
-// Landing pads in the prebuilt `alloc` (compiled to unwind) name these two, but nothing
-// unwinds: the panic handler exits.
-
-#[unsafe(no_mangle)]
-extern "C" fn _Unwind_Resume() -> ! {
-    sys::exit(101)
-}
-
+/// The prebuilt `core`, compiled to unwind, names this, and a build without LTO keeps the
+/// mention. Nothing unwinds: the panic handler exits.
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() -> ! {
     sys::exit(101)
@@ -207,6 +219,8 @@ unsafe extern "C" fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_void {
     dst
 }
 
+/// Kept in one place: slices are compared all over, and seldom twice in a row.
+#[inline(never)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
     let (a, b) = (a.cast::<u8>(), b.cast::<u8>());

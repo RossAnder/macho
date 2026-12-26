@@ -1,9 +1,9 @@
 [alias]
-# Smallest build: core and alloc rebuilt for size, without unwind tables. Needs nightly
+# Smallest build: core rebuilt for size, without unwind tables. Needs nightly
 # and `rustup component add rust-src`. The binary is at target/<triple>/tiny/macho.
 tiny = [
     "build", "--profile", "tiny", "--target", "x86_64-unknown-linux-gnu",
-    "-Zbuild-std=core,alloc", "-Zbuild-std-features=optimize_for_size",
+    "-Zbuild-std=core", "-Zbuild-std-features=optimize_for_size",
 ]
 
 # The binary is static and not position-independent (build.rs links it so), which
