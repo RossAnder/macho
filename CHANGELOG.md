@@ -19,6 +19,7 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In a terminal, a line too long for the space beside the logo continues below itself
   there, rather than running into the logo.
 - `NO_COLOR` support.
+- An Arch package, in `packaging/macho-git`.
 - A static binary that links neither the standard library nor libc, for x86-64 and
   aarch64 Linux. On x86-64 it is 35 KB (2026-12-27, `cargo build --release`): the drawn
   logos are coded as pieces of text they share, one block of memory stands in for an

@@ -1,0 +1,45 @@
+# macho, built from the last commit on GitHub. `pkgver()` sets the version in
+# each build, so the one below need not follow.
+pkgname=macho-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='A small, fast system fetch with solid block-art logos'
+arch=(x86_64 aarch64)
+url='https://github.com/RossAnder/macho'
+license=('MIT OR Apache-2.0')
+makedepends=(cargo git)
+provides=(macho)
+conflicts=(macho)
+options=(!debug)
+source=("macho::git+$url.git")
+sha256sums=(SKIP)
+
+pkgver() {
+  cd macho
+  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd macho
+  cargo fetch --locked
+}
+
+# makepkg's flags would replace those in .cargo/config.toml, which the static
+# binary is meant to be compiled with.
+build() {
+  cd macho
+  unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  cargo build --release --frozen
+}
+
+check() {
+  cd macho
+  unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  cargo test --frozen
+}
+
+package() {
+  cd macho
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/macho
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE
+}

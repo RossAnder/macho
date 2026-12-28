@@ -9,7 +9,7 @@ repository = "https://github.com/RossAnder/macho"
 readme = "README.md"
 keywords = ["fetch", "neofetch", "sysinfo", "terminal", "cli"]
 categories = ["command-line-utilities"]
-exclude = ["/assets", "/docs", "/scripts", "/.github"]
+exclude = ["/assets", "/docs", "/packaging", "/scripts", "/.github"]
 
 [[bin]]
 name = "macho"

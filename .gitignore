@@ -1,2 +1,6 @@
 /target
 __pycache__/
+/packaging/*/macho/
+/packaging/*/pkg/
+/packaging/*/src/
+*.pkg.tar.zst

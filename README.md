@@ -52,6 +52,16 @@ smaller, by rebuilding `core` for size (it needs
 `rustup component add rust-src --toolchain nightly`). It starts no faster. The binary
 lands in `target/x86_64-unknown-linux-gnu/tiny/`.
 
+On Arch, [`packaging/macho-git`](packaging/macho-git/PKGBUILD) builds a package of the
+last commit here: run `makepkg -si` in it, or have paru build it and keep it current, with
+this in `paru.conf`, `Devel` under its `[options]`, and `paru -Sy --pkgbuilds macho-git`:
+
+```ini
+[macho]
+Url = https://github.com/RossAnder/macho
+Path = packaging
+```
+
 Tagged [releases](https://github.com/RossAnder/macho/releases) attach prebuilt
 binaries for x86-64 and aarch64, which run on any distribution.
 
