@@ -88,10 +88,11 @@ fn join_pieces(rows: &mut Vec<Vec<String>>) {
     }
 }
 
-/// The pieces, and each logo's width, number of rows, and rows in colour and plain, in
-/// the order of `LOGOS`: what `src/render.rs` calls `DRAWN`.
-fn drawn() -> String {
-    let art: Vec<_> = logo::LOGOS.iter().flat_map(|l| [true, false].map(|color| l.render(color))).collect();
+/// Every logo drawn with `blocks`: the pieces, and each logo's width, number of rows, and
+/// rows in colour and plain, in the order of `LOGOS`.
+fn drawn(blocks: logo::Blocks) -> String {
+    let art: Vec<_> =
+        logo::LOGOS.iter().flat_map(|l| [true, false].map(|color| l.render(blocks, color))).collect();
     let mut all: Vec<_> = art.iter().flat_map(rows).collect();
     join_pieces(&mut all);
 
@@ -117,12 +118,14 @@ fn drawn() -> String {
             art[0].width, l.name,
         );
     }
-    src + "] }\n"
+    src + "] },\n"
 }
 
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("art.rs");
-    std::fs::write(out, drawn()).expect("OUT_DIR is writable");
+    // What `src/render.rs` calls `DRAWN`.
+    let src = logo::Blocks::ALL.map(drawn).concat();
+    std::fs::write(out, format!("[\n{src}]\n")).expect("OUT_DIR is writable");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         // rustc links musl's own crt1.o into musl targets, and its `_start` clashes with ours.
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {

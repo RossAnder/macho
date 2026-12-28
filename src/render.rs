@@ -1,7 +1,7 @@
 //! Lays the logo and the info column side by side.
 
 use crate::info::{ARCH, Cpu, Desktop, Memory, System};
-use crate::logo::{GAP, LOGOS, Logo, MARGIN};
+use crate::logo::{Blocks, GAP, LOGOS, Logo, MARGIN};
 use crate::num::Decimal;
 use crate::output::Output;
 use crate::term::fg_code;
@@ -33,7 +33,7 @@ const NARROWEST: usize = KEY + 8;
 /// The normal colours above their bright counterparts.
 const PALETTE: [&str; 2] = [swatches!(30 31 32 33 34 35 36 37), swatches!(90 91 92 93 94 95 96 97)];
 
-/// Every logo as `build.rs` drew it.
+/// Every logo as `build.rs` drew it with one kind of block.
 struct Drawn {
     /// Text that recurs in the logos: up to 15 bytes, and how many in the last.
     pieces: &'static [[u8; 16]],
@@ -51,11 +51,12 @@ struct DrawnLogo {
     plain: &'static [u8],
 }
 
-static DRAWN: Drawn = include!(concat!(env!("OUT_DIR"), "/art.rs"));
+/// In the order of `Blocks`.
+static DRAWN: [Drawn; 2] = include!(concat!(env!("OUT_DIR"), "/art.rs"));
 
-fn drawn(logo: &Logo) -> &'static DrawnLogo {
+fn drawn(logo: &Logo, blocks: Blocks) -> &'static DrawnLogo {
     let at = LOGOS.iter().position(|l| core::ptr::eq(l, logo));
-    at.and_then(|at| DRAWN.logos.get(at)).expect("build.rs draws every logo")
+    at.and_then(|at| DRAWN[blocks as usize].logos.get(at)).expect("build.rs draws every logo")
 }
 
 /// A line of the info column.
@@ -82,8 +83,15 @@ enum Value<'a> {
 
 /// Pushes the whole fetch: the art and the info column side by side, each centred on the
 /// other. In a terminal of `columns`, long lines continue on the column's next row.
-pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool, columns: Option<usize>) {
-    let art = drawn(logo);
+pub fn compose(
+    to: &mut Output,
+    sys: &System,
+    logo: &Logo,
+    blocks: Blocks,
+    color: bool,
+    columns: Option<usize>,
+) {
+    let art = drawn(logo, blocks);
 
     let fields = [
         ("os       ", sys.os.map(Value::Os)),
@@ -125,6 +133,7 @@ pub fn compose(to: &mut Output, sys: &System, logo: &Logo, color: bool, columns:
     let info_top = (height - info_height) / 2;
     out.above = (height - art_height) / 2;
     out.codes = if color { art.color } else { art.plain }.iter();
+    out.pieces = DRAWN[blocks as usize].pieces;
 
     (0..info_top).for_each(|_| out.start_row());
     for &line in lines {
@@ -155,8 +164,10 @@ struct Out<'a, 'b> {
     /// The style of the text being pushed, to take up again after a break.
     style: Style,
 
-    /// The art's rows still to come, how many blank ones precede them, and their width.
+    /// The art's rows still to come and the pieces they are made of, how many blank rows
+    /// precede them, and their width.
     codes: core::slice::Iter<'static, u8>,
+    pieces: &'static [[u8; 16]],
     above: usize,
     blank: usize,
 
@@ -181,6 +192,7 @@ impl<'a, 'b> Out<'a, 'b> {
             accent: [0x1b, b'[', b'0' + accent / 10, b'0' + accent % 10, b'm'],
             style: Style::Code(RESET),
             codes: [].iter(),
+            pieces: &[],
             above: 0,
             blank: 0,
             room: usize::MAX,
@@ -269,7 +281,7 @@ impl<'a, 'b> Out<'a, 'b> {
     }
 
     fn art_row(&mut self) {
-        while let Some(piece) = self.codes.next().and_then(|&code| DRAWN.pieces.get(usize::from(code))) {
+        while let Some(piece) = self.codes.next().and_then(|&code| self.pieces.get(usize::from(code))) {
             self.to.push_piece(piece);
         }
     }
@@ -432,12 +444,17 @@ mod tests {
         pushed(|to| f(&mut Out::new(to, false, 34)))
     }
 
-    fn composed(sys: &System, logo: &Logo, color: bool) -> String {
-        composed_in(sys, logo, color, None)
+    fn composed(sys: &System, logo: &Logo, blocks: Blocks, color: bool) -> String {
+        composed_in(sys, logo, blocks, color, None)
     }
 
-    fn composed_in(sys: &System, logo: &Logo, color: bool, columns: Option<usize>) -> String {
-        pushed(|to| compose(to, sys, logo, color, columns))
+    fn composed_in(sys: &System, logo: &Logo, blocks: Blocks, color: bool, columns: Option<usize>) -> String {
+        pushed(|to| compose(to, sys, logo, blocks, color, columns))
+    }
+
+    /// Every way to draw a logo.
+    fn styles() -> impl Iterator<Item = (Blocks, bool)> {
+        Blocks::ALL.into_iter().flat_map(|blocks| [(blocks, false), (blocks, true)])
     }
 
     fn pushed(f: impl FnOnce(&mut Output)) -> String {
@@ -478,12 +495,13 @@ mod tests {
     }
 
     /// A drawn logo's rows as text, each without its newline.
-    fn drawn_rows(logo: &Logo, color: bool) -> Vec<String> {
-        let art = drawn(logo);
+    fn drawn_rows(logo: &Logo, blocks: Blocks, color: bool) -> Vec<String> {
+        let art = drawn(logo, blocks);
         let mut codes = if color { art.color } else { art.plain }.iter();
         let mut row = || {
             rendered(|out| {
                 out.codes = codes.clone();
+                out.pieces = DRAWN[blocks as usize].pieces;
                 out.art_row();
                 codes = out.codes.clone();
             })
@@ -496,9 +514,9 @@ mod tests {
     #[test]
     fn drawn_logos_match_the_renderer() {
         for logo in LOGOS {
-            for color in [true, false] {
-                let (rows, live) = (drawn_rows(logo, color), logo.render(color));
-                assert_eq!(usize::from(drawn(logo).width), live.width, "{}", logo.name);
+            for (blocks, color) in styles() {
+                let (rows, live) = (drawn_rows(logo, blocks, color), logo.render(blocks, color));
+                assert_eq!(usize::from(drawn(logo, blocks).width), live.width, "{}", logo.name);
                 assert_eq!(rows.len(), live.lines.len(), "{}", logo.name);
                 for (i, row) in rows.iter().enumerate() {
                     let line = live.lines.line(i).unwrap();
@@ -510,7 +528,7 @@ mod tests {
 
     #[test]
     fn pieces_hold_the_text_they_claim() {
-        for piece in DRAWN.pieces {
+        for piece in DRAWN.iter().flat_map(|drawn| drawn.pieces) {
             let text = &piece[..usize::from(piece[15])];
             assert!(!text.is_empty() && str::from_utf8(text).is_ok(), "{piece:?}");
         }
@@ -535,10 +553,10 @@ mod tests {
         let swatches = ["".to_owned(), "███ ".repeat(8), "███ ".repeat(8)];
 
         for logo in LOGOS {
-            for color in [false, true] {
-                let art = drawn_rows(logo, color);
-                let blank = " ".repeat(MARGIN.len() + usize::from(drawn(logo).width));
-                let text = composed(&system(), logo, color);
+            for (blocks, color) in styles() {
+                let art = drawn_rows(logo, blocks, color);
+                let blank = " ".repeat(MARGIN.len() + usize::from(drawn(logo, blocks).width));
+                let text = composed(&system(), logo, blocks, color);
                 let rows: Vec<&str> =
                     text.strip_prefix('\n').unwrap().strip_suffix("\n\n").unwrap().split('\n').collect();
                 let expected: Vec<&String> = info.iter().chain(swatches.iter().filter(|_| color)).collect();
@@ -578,8 +596,8 @@ mod tests {
             ..system()
         };
         let logo = crate::logo::by_name(b"egg").unwrap();
-        let width = MARGIN.len() + usize::from(drawn(logo).width) + GAP.len();
-        let text = composed(&bare, logo, false);
+        let width = MARGIN.len() + usize::from(drawn(logo, Blocks::Half).width) + GAP.len();
+        let text = composed(&bare, logo, Blocks::Half, false);
         let beside: Vec<String> = text.lines().map(|row| row.chars().skip(width).collect()).collect();
         let shown: Vec<&str> =
             beside.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
@@ -589,14 +607,14 @@ mod tests {
     #[test]
     fn long_names_get_a_rule_as_long() {
         let sys = System { user: &[b'u'; 70], host: &[b'h'; 70], ..system() };
-        let text = composed(&sys, crate::logo::by_name(b"egg").unwrap(), false);
+        let text = composed(&sys, crate::logo::by_name(b"egg").unwrap(), Blocks::Half, false);
         assert_eq!(text.matches('─').count(), 141);
     }
 
     /// The info column of a fetch, once the art beside it has been checked and cut off.
-    fn column(text: &str, logo: &Logo, color: bool) -> Vec<String> {
-        let mut art = drawn_rows(logo, color).into_iter().map(|row| visible(&row)).peekable();
-        let width = MARGIN.len() + usize::from(drawn(logo).width);
+    fn column(text: &str, logo: &Logo, blocks: Blocks, color: bool) -> Vec<String> {
+        let mut art = drawn_rows(logo, blocks, color).into_iter().map(|row| visible(&row)).peekable();
+        let width = MARGIN.len() + usize::from(drawn(logo, blocks).width);
         let column = visible(text.strip_prefix('\n').unwrap().strip_suffix("\n\n").unwrap())
             .split('\n')
             .map(|row| {
@@ -620,9 +638,9 @@ mod tests {
         };
         let logo = crate::logo::by_name(b"fedora").unwrap();
         let os_end = " ".repeat(KEY) + "Edition) " + ARCH;
-        for color in [false, true] {
-            let text = composed_in(&sys, logo, color, Some(80));
-            let mut shown = column(&text, logo, color);
+        for (blocks, color) in styles() {
+            let text = composed_in(&sys, logo, blocks, color, Some(80));
+            let mut shown = column(&text, logo, blocks, color);
             shown.retain(|line| !line.is_empty() && !line.starts_with('█'));
             assert_eq!(
                 shown,
@@ -643,24 +661,24 @@ mod tests {
             );
         }
         // The style that the break interrupted is taken up again after it.
-        assert!(composed_in(&sys, logo, true, Some(80)).contains("   \x1b[1;34mternal\x1b[0m"));
+        assert!(composed_in(&sys, logo, Blocks::Half, true, Some(80)).contains("   \x1b[1;34mternal\x1b[0m"));
     }
 
     #[test]
     fn no_row_is_wider_than_the_terminal() {
         let sys = System { os: Some(b"Fedora Linux 43 (Workstation Edition)"), ..system() };
         for logo in LOGOS {
-            let narrowest = MARGIN.len() + usize::from(drawn(logo).width) + GAP.len() + NARROWEST;
-            for color in [false, true] {
+            for (blocks, color) in styles() {
+                let narrowest = MARGIN.len() + usize::from(drawn(logo, blocks).width) + GAP.len() + NARROWEST;
                 for columns in narrowest..120 {
-                    let text = composed_in(&sys, logo, color, Some(columns));
+                    let text = composed_in(&sys, logo, blocks, color, Some(columns));
                     let widest = visible(&text).lines().map(|row| row.chars().count()).max().unwrap();
                     assert!(widest <= columns, "{} is {widest} wide in {columns}", logo.name);
-                    column(&text, logo, color);
+                    column(&text, logo, blocks, color);
                 }
-                let unbroken = composed(&sys, logo, color);
-                assert_eq!(composed_in(&sys, logo, color, Some(120)), unbroken);
-                assert_eq!(composed_in(&sys, logo, color, Some(narrowest - 1)), unbroken);
+                let unbroken = composed(&sys, logo, blocks, color);
+                assert_eq!(composed_in(&sys, logo, blocks, color, Some(120)), unbroken);
+                assert_eq!(composed_in(&sys, logo, blocks, color, Some(narrowest - 1)), unbroken);
             }
         }
     }

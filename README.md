@@ -27,9 +27,11 @@ one static binary.
   standard library nor libc: it makes its own system calls, allocates from a static
   arena, and draws logos that were rendered at compile time. See the
   [benchmarks](#benchmarks).
-- **Solid logos.** Logos are small pixel bitmaps drawn with half-block characters, so
-  each terminal cell holds two pixels. The art is in the style of Game Boy sprites: a
-  dark outline, a few tones, and checkerboard dither between them.
+- **Solid logos.** Logos are small pixel bitmaps drawn with block characters. In Alacritty,
+  foot, Ghostty, kitty, WezTerm and GNOME's terminals, which draw sextants themselves,
+  each cell holds six pixels; elsewhere it holds two, in half blocks that any font has.
+  The art is lit from the top left, and shaded with checkerboard dither that holds up on
+  dark and light themes alike.
 - **Themed by your terminal.** Logo colours are ANSI palette indices rather than fixed
   RGB, so the art takes on whatever theme your terminal runs.
 - **Quiet.** A missing source drops its line instead of printing an error, and

@@ -4,23 +4,62 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::logo::Logo;
+use crate::logo::{Blocks, Logo};
 use crate::term::{Block, fg_code};
 
 const DEFAULT_FG: u8 = 39;
 const DEFAULT_BG: u8 = 49;
 
+impl Blocks {
+    pub const ALL: [Self; 2] = [Self::Half, Self::Sextant];
+
+    /// The columns and rows of pixels in a cell.
+    fn cell(self) -> (usize, usize) {
+        match self {
+            Self::Half => (1, 2),
+            Self::Sextant => (2, 3),
+        }
+    }
+
+    /// The character that fills the pixels whose bits are set in `pattern`, which counts
+    /// them from the top left along each row.
+    fn glyph(self, pattern: u32) -> char {
+        match (self, pattern) {
+            (_, 0) => ' ',
+            (Self::Half, 0b01) => '▀',
+            (Self::Half, 0b10) => '▄',
+            // Unicode leaves the halves and the full block out of its run of sextants.
+            (Self::Sextant, 0b01_01_01) => '▌',
+            (Self::Sextant, 0b10_10_10) => '▐',
+            (Self::Sextant, 1..0b11_11_11) => {
+                let skipped = 1 + u32::from(pattern > 0b01_01_01) + u32::from(pattern > 0b10_10_10);
+                char::from_u32(0x1FB00 + pattern - skipped).expect("a sextant")
+            }
+            _ => '█',
+        }
+    }
+}
+
 impl Logo {
     /// Renders the bitmap to terminal lines that are all exactly `width` cells wide.
-    pub fn render(&self, color: bool) -> Art {
-        let (pixels, width, rows) = self.pixels();
-        let pixel = |y: usize, x: usize| if y < rows { pixels[y * width + x] } else { None };
+    pub fn render(&self, blocks: Blocks, color: bool) -> Art {
+        let (pixels, across, down) = self.pixels(blocks);
+        let pixel = |y: usize, x: usize| if y < down && x < across { pixels[y * across + x] } else { None };
 
-        let height = rows.div_ceil(2);
-        let mut lines = Block::new(color, height * width * if color { 8 } else { 3 }, height);
-        for y in (0..rows).step_by(2) {
-            let cells: Vec<_> =
-                (0..width).map(|x| ways_to_draw(pixel(y, x), pixel(y + 1, x), color)).collect();
+        let (cell_width, cell_height) = blocks.cell();
+        let (width, height) = (across.div_ceil(cell_width), down.div_ceil(cell_height));
+        let mut lines = Block::new(color, height * width * if color { 8 } else { 4 }, height);
+        for y in 0..height {
+            let cells: Vec<_> = (0..width)
+                .map(|x| {
+                    let cell: Vec<_> = (0..cell_width * cell_height)
+                        .map(|i| pixel(y * cell_height + i / cell_width, x * cell_width + i % cell_width))
+                        .collect();
+                    ways_to_draw(&cell, blocks, color).unwrap_or_else(|| {
+                        panic!("{} has too many colours in {blocks:?} cell {x} of line {y}", self.name)
+                    })
+                })
+                .collect();
             let mut pen = Pen::DEFAULT;
             for (glyph, next) in cheapest_line(&cells) {
                 pen.change_to(next, &mut lines);
@@ -36,8 +75,8 @@ impl Logo {
 
     /// Every pixel's palette index (`None` where empty), row by row, with the width and
     /// the number of rows.
-    fn pixels(&self) -> (Vec<Option<u8>>, usize, usize) {
-        let rows: Vec<&[u8]> = self.art.lines().map(str::as_bytes).collect();
+    fn pixels(&self, blocks: Blocks) -> (Vec<Option<u8>>, usize, usize) {
+        let rows: Vec<&[u8]> = self.art[blocks as usize].lines().map(str::as_bytes).collect();
         let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         let slot_at = |y: usize, x: usize| match rows.get(y)?.get(x)? {
             d @ b'1'..=b'9' => Some(usize::from(d - b'1')),
@@ -83,19 +122,29 @@ const DEFAULT: u8 = u8::MAX;
 /// Whichever colour the pen already holds.
 const ANY: u8 = u8::MAX - 1;
 
-/// A glyph and the foreground and background it needs to show a cell's two pixels.
+/// A glyph and the foreground and background it needs to show a cell's pixels.
 type Way = (char, u8, u8);
 
-/// The ways to draw a cell with pixel `top` above `bottom`. Two different colours can go
-/// either way up, which lets the cheapest line flip glyphs instead of changing colours.
-fn ways_to_draw(top: Option<u8>, bottom: Option<u8>, color: bool) -> ([Way; 2], usize) {
-    let none = (' ', ANY, DEFAULT);
-    match (top, bottom) {
-        (None, None) => ([none, none], 1),
-        (Some(t), None) => ([('▀', t, DEFAULT), none], 1),
-        (None, Some(b)) => ([('▄', b, DEFAULT), none], 1),
-        (Some(t), Some(b)) if t == b || !color => ([('█', t, ANY), none], 1),
-        (Some(t), Some(b)) => ([('▀', t, b), ('▄', b, t)], 2),
+/// The ways to draw a cell, or `None` if it holds more colours than a cell can show. Two
+/// different colours can go either way round, which lets the cheapest line swap glyphs
+/// instead of changing colours.
+fn ways_to_draw(cell: &[Option<u8>], blocks: Blocks, color: bool) -> Option<([Way; 2], usize)> {
+    // Without colour a pixel is only drawn or not.
+    let cell: Vec<_> = cell.iter().map(|pixel| pixel.map(|c| if color { c } else { 0 })).collect();
+    let mut colors: Vec<u8> = cell.iter().copied().flatten().collect();
+    colors.sort_unstable();
+    colors.dedup();
+    let glyph = |color| {
+        let bits = cell.iter().enumerate().map(|(i, &pixel)| u32::from(pixel == Some(color)) << i);
+        blocks.glyph(bits.sum())
+    };
+    let one = |way| Some(([way, way], 1));
+    match (&colors[..], cell.contains(&None)) {
+        (&[], _) => one((' ', ANY, DEFAULT)),
+        (&[c], false) => one((glyph(c), c, ANY)),
+        (&[c], true) => one((glyph(c), c, DEFAULT)),
+        (&[a, b], false) => Some(([(glyph(a), a, b), (glyph(b), b, a)], 2)),
+        _ => None,
     }
 }
 
@@ -203,8 +252,8 @@ mod tests {
 
     #[test]
     fn every_logo_renders_rectangular() {
-        for logo in LOGOS {
-            let art = logo.render(false);
+        for (logo, blocks) in LOGOS.iter().flat_map(|logo| Blocks::ALL.map(|blocks| (logo, blocks))) {
+            let art = logo.render(blocks, false);
             assert!(art.width > 0, "{} is empty", logo.name);
             for i in 0..art.lines.len() {
                 let line = art.lines.line(i).unwrap();
@@ -213,9 +262,27 @@ mod tests {
         }
     }
 
-    /// Replays a coloured line as a terminal would, giving each cell's top and bottom
-    /// pixel (`None` for the default background).
-    fn decode(line: &str) -> Vec<(Option<u8>, Option<u8>)> {
+    #[test]
+    fn sextants_have_their_unicode_names() {
+        // BLOCK SEXTANT-1, -235, -1246 and -23456, whose digits count pixels from 1.
+        for (pattern, glyph) in
+            [(0b1, '\u{1FB00}'), (0b10110, '\u{1FB14}'), (0b101011, '\u{1FB28}'), (0b111110, '\u{1FB3B}')]
+        {
+            assert_eq!(Blocks::Sextant.glyph(pattern), glyph);
+        }
+    }
+
+    /// The pixels that a glyph fills.
+    fn filled(glyph: char, blocks: Blocks) -> Vec<bool> {
+        let (width, height) = blocks.cell();
+        let pattern = (0..1 << (width * height)).find(|&pattern| blocks.glyph(pattern) == glyph);
+        let pattern = pattern.unwrap_or_else(|| panic!("unexpected glyph {glyph:?}"));
+        (0..width * height).map(|i| pattern >> i & 1 == 1).collect()
+    }
+
+    /// Replays a coloured line as a terminal would, giving each cell's pixels (`None` for
+    /// the default background).
+    fn decode(line: &str, blocks: Blocks) -> Vec<Vec<Option<u8>>> {
         let (mut fg, mut bg, mut cells) = (None, None, Vec::new());
         let mut rest = line;
         while let Some(c) = rest.chars().next() {
@@ -236,13 +303,7 @@ mod tests {
                 rest = &seq[end + 1..];
                 continue;
             }
-            cells.push(match c {
-                ' ' => (bg, bg),
-                '▀' => (fg, bg),
-                '▄' => (bg, fg),
-                '█' => (fg, fg),
-                _ => panic!("unexpected glyph {c:?}"),
-            });
+            cells.push(filled(c, blocks).into_iter().map(|filled| if filled { fg } else { bg }).collect());
             rest = &rest[c.len_utf8()..];
         }
         assert_eq!((fg, bg), (None, None), "line leaves colour on: {line:?}");
@@ -251,31 +312,26 @@ mod tests {
 
     #[test]
     fn coloured_logos_show_exactly_their_pixels() {
-        for logo in LOGOS {
-            let (pixels, width, rows) = logo.pixels();
-            let pixel = |y: usize, x: usize| if y < rows { pixels[y * width + x] } else { None };
-            let art = logo.render(true);
-            let plain = logo.render(false);
+        for (logo, blocks) in LOGOS.iter().flat_map(|logo| Blocks::ALL.map(|blocks| (logo, blocks))) {
+            let (pixels, across, down) = logo.pixels(blocks);
+            let (width, height) = blocks.cell();
+            let art = logo.render(blocks, true);
+            let plain = logo.render(blocks, false);
+            assert_eq!((art.width * width, art.lines.len() * height), (across, down), "{}", logo.name);
             for i in 0..art.lines.len() {
-                let cells = decode(art.lines.line(i).unwrap());
+                let cells = decode(art.lines.line(i).unwrap(), blocks);
                 assert_eq!(cells.len(), art.width, "{} line {i}", logo.name);
-                for (x, &cell) in cells.iter().enumerate() {
-                    assert_eq!(cell, (pixel(2 * i, x), pixel(2 * i + 1, x)), "{} cell {x},{i}", logo.name);
+                for (x, cell) in cells.iter().enumerate() {
+                    for (at, &pixel) in cell.iter().enumerate() {
+                        let (px, py) = (x * width + at % width, i * height + at / width);
+                        assert_eq!(pixel, pixels[py * across + px], "{} pixel {px},{py}", logo.name);
+                    }
                 }
                 // The plain render draws the same shape.
-                let shape: Vec<_> = cells.iter().map(|&(t, b)| (t.is_some(), b.is_some())).collect();
-                let plain_shape: Vec<_> = plain
-                    .lines
-                    .line(i)
-                    .unwrap()
-                    .chars()
-                    .map(|c| match c {
-                        ' ' => (false, false),
-                        '▀' => (true, false),
-                        '▄' => (false, true),
-                        _ => (true, true),
-                    })
-                    .collect();
+                let shape: Vec<Vec<_>> =
+                    cells.iter().map(|cell| cell.iter().map(Option::is_some).collect()).collect();
+                let plain_shape: Vec<_> =
+                    plain.lines.line(i).unwrap().chars().map(|c| filled(c, blocks)).collect();
                 assert_eq!(shape, plain_shape, "{} line {i}", logo.name);
             }
         }

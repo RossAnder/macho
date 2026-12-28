@@ -1,11 +1,14 @@
-//! Logos as small pixel bitmaps, drawn with half-block characters so each terminal
-//! cell carries two vertical pixels.
+//! Logos as small pixel bitmaps, drawn with block characters that hold several pixels to
+//! a terminal cell.
 //!
-//! Bitmaps live in `logos/<name>.txt`: `.` is empty and `1`–`9` index into the
-//! logo's `colors`, which are ANSI palette indices so the art follows the terminal
-//! theme. The built-in logos are drawn like Game Boy sprites and carry their own
-//! lighting in the bitmap (`shaded: false`). In shaded logos, normal colours 1–7 dither
-//! into their bright twins down the height of their slot instead.
+//! Each logo is drawn twice, to cover the same cells: in `logos/<name>.txt` with
+//! sextants, two pixels by three to a cell, and in `logos/half/<name>.txt` with half
+//! blocks, one by two, for terminals that may not have sextants. In both, `.` is empty
+//! and `1`–`9` index into the logo's `colors`, which are ANSI palette indices so the art
+//! follows the terminal theme. A cell has room for two colours, or for one beside empty
+//! pixels. The built-in logos carry their own lighting in the bitmap (`shaded: false`). In
+//! shaded logos, normal colours 1–7 dither into their bright twins down the height of
+//! their slot instead.
 
 /// The blank columns left of a logo, which build.rs draws into each row, and between it
 /// and the text beside it.
@@ -22,8 +25,42 @@ pub struct Logo {
     // bitmaps stay out of it.
     #[cfg(any(test, not(prerendered)))]
     pub(crate) shaded: bool,
+    /// In the order of `Blocks`.
     #[cfg(any(test, not(prerendered)))]
-    pub(crate) art: &'static str,
+    pub(crate) art: [&'static str; 2],
+}
+
+/// The characters a logo is drawn with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Blocks {
+    Half,
+    Sextant,
+}
+
+/// Terminals, by process name or `TERM`, that draw sextants themselves. In any other they
+/// come from a font, which may lack them.
+const DRAW_SEXTANTS: &[&[u8]] = &[
+    b"alacritty",
+    b"foot",
+    b"ghostty",
+    b"gnome-terminal",
+    b"kgx",
+    b"kitty",
+    b"ptyxis",
+    b"wezterm",
+    b"xterm-ghostty",
+    b"xterm-kitty",
+];
+
+impl Blocks {
+    /// The finest blocks that are sure to show in a terminal known by any of `names`.
+    pub fn shown_by(names: [Option<&[u8]>; 2]) -> Self {
+        if names.iter().flatten().any(|name| DRAW_SEXTANTS.contains(name)) {
+            Self::Sextant
+        } else {
+            Self::Half
+        }
+    }
 }
 
 macro_rules! logo {
@@ -38,7 +75,10 @@ macro_rules! logo {
             #[cfg(any(test, not(prerendered)))]
             shaded: $shaded,
             #[cfg(any(test, not(prerendered)))]
-            art: include_str!(concat!("../logos/", $name, ".txt")),
+            art: [
+                include_str!(concat!("../logos/half/", $name, ".txt")),
+                include_str!(concat!("../logos/", $name, ".txt")),
+            ],
         }
     };
 }
@@ -47,17 +87,17 @@ const FALLBACK: &str = "linux";
 
 /// A static, so that a logo can be told by its address.
 pub(crate) static LOGOS: &[Logo] = &[
-    logo!("arch", ids: ["arch", "archarm"], colors: [4, 0, 12, 15], shaded: false),
+    logo!("arch", ids: ["arch", "archarm"], colors: [4, 12, 15], shaded: false),
     logo!("alpine", ids: ["alpine"], colors: [4, 0, 7, 8, 12, 15], shaded: false),
-    logo!("debian", ids: ["debian"], colors: [1, 0, 9, 15], shaded: false),
-    logo!("endeavouros", ids: ["endeavouros"], colors: [5, 0, 1, 4, 9, 12, 13, 15], shaded: false),
-    logo!("fedora", ids: ["fedora"], colors: [4, 0, 7, 12, 15], shaded: false),
-    logo!("nixos", ids: ["nixos"], colors: [4, 0, 6, 12, 15], shaded: false),
-    logo!("ubuntu", ids: ["ubuntu"], colors: [1, 0, 9, 15], shaded: false),
+    logo!("debian", ids: ["debian"], colors: [1, 3, 15], shaded: false),
+    logo!("endeavouros", ids: ["endeavouros"], colors: [1, 3, 4, 15], shaded: false),
+    logo!("fedora", ids: ["fedora"], colors: [4, 0, 12, 15], shaded: false),
+    logo!("nixos", ids: ["nixos"], colors: [4, 12, 15], shaded: false),
+    logo!("ubuntu", ids: ["ubuntu"], colors: [1, 0, 3, 15], shaded: false),
     logo!("void", ids: ["void"], colors: [2, 0, 10, 15], shaded: false),
-    logo!("linux", ids: [], colors: [3, 0, 7, 8, 11, 15], shaded: false),
-    logo!("windows", ids: [], colors: [4, 0, 1, 2, 9, 10, 11, 12, 15], shaded: false),
-    logo!("egg", ids: [], colors: [3, 0, 7, 8, 11, 15], shaded: false),
+    logo!("linux", ids: [], colors: [3, 0, 1, 7, 8, 15], shaded: false),
+    logo!("windows", ids: [], colors: [4, 0, 1, 2, 3, 8, 12, 15], shaded: false),
+    logo!("egg", ids: [], colors: [3, 0, 1, 7, 8, 15], shaded: false),
 ];
 
 pub fn by_name(name: &[u8]) -> Option<&'static Logo> {
@@ -97,7 +137,8 @@ mod tests {
     #[test]
     fn every_colour_slot_is_defined() {
         for logo in LOGOS {
-            let max = logo.art.bytes().filter(u8::is_ascii_digit).max().unwrap_or(b'1');
+            let digits = logo.art.iter().flat_map(|art| art.bytes()).filter(u8::is_ascii_digit);
+            let max = digits.max().unwrap_or(b'1');
             assert!(usize::from(max - b'0') <= logo.colors.len(), "{} uses an undefined colour", logo.name);
         }
     }
@@ -105,9 +146,22 @@ mod tests {
     #[test]
     fn every_logo_leaves_room_for_the_info_column() {
         for logo in LOGOS {
-            let width = logo.art.lines().map(str::len).max().unwrap_or(0);
-            assert!(width <= 36 && logo.art.lines().count() <= 32, "{} is too large", logo.name);
+            let [half, sextant] = Blocks::ALL.map(|blocks| {
+                let art = logo.render(blocks, false);
+                (art.width, art.lines.len())
+            });
+            assert!(half.0 <= 36 && half.1 <= 16, "{} is too large", logo.name);
+            assert_eq!(half, sextant, "{} changes size with its blocks", logo.name);
         }
+    }
+
+    #[test]
+    fn sextants_go_only_to_terminals_that_draw_them() {
+        assert_eq!(Blocks::shown_by([Some(b"alacritty"), Some(b"alacritty")]), Blocks::Sextant);
+        assert_eq!(Blocks::shown_by([Some(b"ssh"), Some(b"xterm-kitty")]), Blocks::Sextant);
+        assert_eq!(Blocks::shown_by([Some(b"xterm"), Some(b"xterm-256color")]), Blocks::Half);
+        assert_eq!(Blocks::shown_by([Some(b"linux"), Some(b"linux")]), Blocks::Half);
+        assert_eq!(Blocks::shown_by([None, None]), Blocks::Half);
     }
 
     #[test]

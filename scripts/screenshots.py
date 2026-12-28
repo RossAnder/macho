@@ -3,7 +3,7 @@
 
 Builds the release binary, runs it, lays the ANSI output on a cell grid and draws
 that as SVG in the eggshell palettes, then rasterises it with `rsvg-convert`.
-Half blocks become exact rectangles rather than glyphs, so the logos have no seams
+Block characters become exact rectangles rather than glyphs, so the logos have no seams
 whatever the font's line metrics; everything else is set in IosevkaTerm.
 
 Needs `cargo`, `fish`, `rsvg-convert` and the IosevkaTerm Nerd Font Mono font.
@@ -14,7 +14,6 @@ usage: scripts/screenshots.py [out_dir]     (default: assets)
 """
 
 import json
-import math
 import os
 import re
 import shutil
@@ -133,19 +132,26 @@ def colour(theme: dict, c: int | str | None, dim: bool = False) -> str:
     return theme["normal" if c < 8 else "bright"][c & 7]
 
 
-def halves(cell: Cell, theme: dict) -> tuple[str | None, str | None]:
-    """The fill of a cell's top and bottom half, if any."""
+def block_glyphs() -> dict[str, list[bool]]:
+    """Which parts of a cell each block character fills, for a cell cut in two across and
+    six down: a half block is three parts tall and a sextant two."""
+    glyphs = {" ": [False] * 12, "█": [True] * 12}
+    glyphs |= {"▀": [True] * 6 + [False] * 6, "▄": [False] * 6 + [True] * 6}
+    sextants = map(chr, range(0x1FB00, 0x1FB3C))
+    for pattern in range(1, 63):
+        ch = {0b010101: "▌", 0b101010: "▐"}.get(pattern) or next(sextants)
+        glyphs[ch] = [bool(pattern >> (part // 4 * 2 + part % 2) & 1) for part in range(12)]
+    return glyphs
+
+
+BLOCKS = block_glyphs()
+
+
+def parts(cell: Cell, theme: dict) -> list[str | None]:
+    """The fill of each part of a cell, if any."""
     fg = colour(theme, cell.fg)
     bg = None if cell.bg is None else colour(theme, cell.bg)
-    match cell.ch:
-        case "█":
-            return fg, fg
-        case "▀":
-            return fg, bg
-        case "▄":
-            return bg, fg
-        case _:
-            return bg, bg
+    return [fg if filled else bg for filled in BLOCKS.get(cell.ch, BLOCKS[" "])]
 
 
 def window(inner_w: int, inner_h: int, theme: dict) -> list[str]:
@@ -174,9 +180,8 @@ def svg(grid: Grid, theme: dict) -> str:
     cols = max((len(r) for r in grid), default=0)
     out = window(cols * CELL_W, len(grid) * CELL_H, theme)
     ox, oy = MARGIN + PAD_X, MARGIN + PAD_Y
-    half = CELL_H // 2
 
-    def run_rects(y: int, h: int, fills: list[str | None]) -> None:
+    def run_rects(y: int, h: int, fills: list[str | None], unit: int = CELL_W) -> None:
         x = 0
         while x < len(fills):
             fill = fills[x]
@@ -185,23 +190,25 @@ def svg(grid: Grid, theme: dict) -> str:
                 end += 1
             if fill:
                 out.append(
-                    f'<rect x="{ox + x * CELL_W}" y="{y}" width="{(end - x) * CELL_W}" height="{h}" fill="{fill}"/>'
+                    f'<rect x="{ox + x * unit}" y="{y}" width="{(end - x) * unit}" height="{h}" fill="{fill}"/>'
                 )
             x = end
 
     for r, row in enumerate(grid):
         top = oy + r * CELL_H
-        pairs = [halves(c, theme) for c in row]
-        run_rects(top, half, [p[0] for p in pairs])
-        run_rects(top + half, CELL_H - half, [p[1] for p in pairs])
+        cells = [parts(c, theme) for c in row]
+        for part in range(6):
+            y0, y1 = (round(CELL_H * edge / 6) for edge in (part, part + 1))
+            fills = [fill for cell in cells for fill in cell[2 * part : 2 * part + 2]]
+            run_rects(top + y0, y1 - y0, fills, CELL_W // 2)
         # Box-drawing rules as Alacritty's builtin_box_drawing draws them: a crisp line.
         run_rects(
-            top + half - 1,
+            top + CELL_H // 2 - 1,
             1,
             [colour(theme, c.fg, c.dim) if c.ch == "─" else None for c in row],
         )
 
-        text_cells = [(x, c) for x, c in enumerate(row) if c.ch not in " █▀▄─"]
+        text_cells = [(x, c) for x, c in enumerate(row) if c.ch not in BLOCKS and c.ch != "─"]
         i = 0
         while i < len(text_cells):
             x0, first = text_cells[i]
@@ -313,7 +320,7 @@ def gallery() -> Grid:
     arts = {}
     for name in names:
         lines = (ROOT / "logos" / f"{name}.txt").read_text().splitlines()
-        art_w, art_h = max(map(len, lines)), math.ceil(len(lines) / 2)
+        art_w, art_h = max(map(len, lines)) // 2, len(lines) // 3
         out = parse_ansi(macho("--logo", name).strip("\n"))
         top = (len(out) - art_h) // 2
         arts[name] = [row[2 : 2 + art_w] for row in out[top : top + art_h]]

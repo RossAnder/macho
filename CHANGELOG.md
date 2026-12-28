@@ -12,20 +12,21 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spawning processes.
 - On Arm, where the kernel gives no CPU model, the cores are named from their codes,
   such as `Neoverse N1` or `Cortex-A55 + Cortex-A76`.
-- Half-block pixel logos in the terminal's own palette, drawn in the style of Game Boy
-  sprites, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and listed with
-  `--list-logos`. None is wider than 36 columns, which leaves room for the text beside
-  it in an 80-column terminal.
+- Pixel logos in the terminal's own palette, lit from the top left and shaded with
+  checkerboard dither, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and
+  listed with `--list-logos`. None is wider than 36 columns, which leaves room for the
+  text beside it in an 80-column terminal. They are drawn with sextants, six pixels to a
+  cell, in terminals known to draw those themselves, and with half blocks in any other.
 - In a terminal, a line too long for the space beside the logo continues below itself
   there, rather than running into the logo.
 - `NO_COLOR` support.
 - An Arch package, in `packaging/macho-git`.
 - A static binary that links neither the standard library nor libc, for x86-64 and
-  aarch64 Linux. On x86-64 it is 35 KB (2026-12-27, `cargo build --release`): the drawn
+  aarch64 Linux. On x86-64 it is 45 KB (2026-12-28, `cargo build --release`): the drawn
   logos are coded as pieces of text they share, one block of memory stands in for an
   allocator, and a release build reports a panic without its message.
-- Logos are drawn with as few colour changes as their pixels allow, flipping half-block
-  glyphs instead of switching colours, which makes them 7–33% smaller to print.
+- Logos are drawn with as few colour changes as their pixels allow, swapping a glyph for
+  its inverse instead of switching colours.
 - Package databases of any size are counted quickly: a large dpkg, apk or xbps
   database is mapped and searched in place rather than read through a buffer, which
   cuts a fetch over a 3.5 MB dpkg status file from 1.7 ms to 0.3 ms.
