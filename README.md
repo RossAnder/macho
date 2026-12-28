@@ -29,7 +29,8 @@ one static binary.
   [benchmarks](#benchmarks).
 - **Solid logos.** Logos are small pixel bitmaps drawn with block characters. In Alacritty,
   foot, Ghostty, kitty, WezTerm and GNOME's terminals, which draw sextants themselves,
-  each cell holds six pixels; elsewhere it holds two, in half blocks that any font has.
+  and in tmux, which is taken to run in one of them, each cell holds six pixels;
+  elsewhere it holds two, in half blocks that any font has.
   The art is lit from the top left, and shaded with checkerboard dither that holds up on
   dark and light themes alike.
 - **Themed by your terminal.** Logo colours are ANSI palette indices rather than fixed

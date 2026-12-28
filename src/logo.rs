@@ -38,7 +38,8 @@ pub enum Blocks {
 }
 
 /// Terminals, by process name or `TERM`, that draw sextants themselves. In any other they
-/// come from a font, which may lack them.
+/// come from a font, which may lack them. tmux hides the terminal it runs in, which is
+/// taken to be one of these.
 const DRAW_SEXTANTS: &[&[u8]] = &[
     b"alacritty",
     b"foot",
@@ -47,13 +48,14 @@ const DRAW_SEXTANTS: &[&[u8]] = &[
     b"kgx",
     b"kitty",
     b"ptyxis",
+    b"tmux",
     b"wezterm",
     b"xterm-ghostty",
     b"xterm-kitty",
 ];
 
 impl Blocks {
-    /// The finest blocks that are sure to show in a terminal known by any of `names`.
+    /// The finest blocks to expect of a terminal known by any of `names`.
     pub fn shown_by(names: [Option<&[u8]>; 2]) -> Self {
         if names.iter().flatten().any(|name| DRAW_SEXTANTS.contains(name)) {
             Self::Sextant
@@ -156,9 +158,10 @@ mod tests {
     }
 
     #[test]
-    fn sextants_go_only_to_terminals_that_draw_them() {
+    fn sextants_go_only_to_terminals_expected_to_draw_them() {
         assert_eq!(Blocks::shown_by([Some(b"alacritty"), Some(b"alacritty")]), Blocks::Sextant);
         assert_eq!(Blocks::shown_by([Some(b"ssh"), Some(b"xterm-kitty")]), Blocks::Sextant);
+        assert_eq!(Blocks::shown_by([Some(b"tmux"), Some(b"screen-256color")]), Blocks::Sextant);
         assert_eq!(Blocks::shown_by([Some(b"xterm"), Some(b"xterm-256color")]), Blocks::Half);
         assert_eq!(Blocks::shown_by([Some(b"linux"), Some(b"linux")]), Blocks::Half);
         assert_eq!(Blocks::shown_by([None, None]), Blocks::Half);

@@ -16,7 +16,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkerboard dither, chosen from `os-release` `ID`/`ID_LIKE` or with `--logo`, and
   listed with `--list-logos`. None is wider than 36 columns, which leaves room for the
   text beside it in an 80-column terminal. They are drawn with sextants, six pixels to a
-  cell, in terminals known to draw those themselves, and with half blocks in any other.
+  cell, in tmux and in terminals known to draw those themselves, and with half blocks in
+  any other.
 - In a terminal, a line too long for the space beside the logo continues below itself
   there, rather than running into the logo.
 - `NO_COLOR` support.
