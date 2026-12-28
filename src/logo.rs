@@ -49,6 +49,7 @@ const DRAW_SEXTANTS: &[&[u8]] = &[
     b"kitty",
     b"ptyxis",
     b"tmux",
+    b"tmux-256color",
     b"wezterm",
     b"xterm-ghostty",
     b"xterm-kitty",
@@ -162,6 +163,8 @@ mod tests {
         assert_eq!(Blocks::shown_by([Some(b"alacritty"), Some(b"alacritty")]), Blocks::Sextant);
         assert_eq!(Blocks::shown_by([Some(b"ssh"), Some(b"xterm-kitty")]), Blocks::Sextant);
         assert_eq!(Blocks::shown_by([Some(b"tmux"), Some(b"screen-256color")]), Blocks::Sextant);
+        assert_eq!(Blocks::shown_by([Some(b"ssh"), Some(b"tmux-256color")]), Blocks::Sextant);
+        assert_eq!(Blocks::shown_by([Some(b"ssh"), Some(b"xterm-256color")]), Blocks::Half);
         assert_eq!(Blocks::shown_by([Some(b"xterm"), Some(b"xterm-256color")]), Blocks::Half);
         assert_eq!(Blocks::shown_by([Some(b"linux"), Some(b"linux")]), Blocks::Half);
         assert_eq!(Blocks::shown_by([None, None]), Blocks::Half);
